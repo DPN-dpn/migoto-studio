@@ -24,14 +24,14 @@ export interface SuggestionItem {
 
 /** Standard section templates suggested when opening a bracket `[` at the start of a line */
 export const SECTION_TEMPLATES = [
-  { label: '[Constants]', insert: 'Constants]\nglobal persist $${1:myvar} = ${2:0}\n', desc: '전역 변수 선언 섹션' },
-  { label: '[KeyToggle]', insert: 'Key${1:Toggle}]\nkey = ${2:no_modifiers} ${3:VK_F1}\ntype = cycle\n$$${4:myvar} = ${5:0,1}\n', desc: '키 입력 토글/순환 변수' },
-  { label: '[Present]', insert: 'Present]\nif $$${1:swapvar} == ${2:1}\n\t$0\nendif\n', desc: '프레임 렌더링 시 조건 분기' },
-  { label: '[TextureOverride]', insert: 'TextureOverride${1:Name}]\nhash = ${2:00000000}\nmatch_priority = ${3:0}\n', desc: '텍스처/버퍼 해시 오버라이드' },
-  { label: '[ShaderOverride]', insert: 'ShaderOverride${1:Name}]\nhash = ${2:0000000000000000}\n', desc: '셰이더 해시 오버라이드' },
-  { label: '[ResourceBuffer]', insert: 'Resource${1:Name}]\ntype = Buffer\nstride = ${2:40}\nfilename = ${3:Meshes/File.buf}\n', desc: '메시 버퍼 리소스 정의' },
-  { label: '[ResourceTexture]', insert: 'Resource${1:Name}]\nfilename = ${2:Textures/File.dds}\n', desc: '텍스처 파일 리소스 정의' },
-  { label: '[CommandList]', insert: 'CommandList${1:Name}]\n$0\n', desc: '재사용 가능한 명령 모음' },
+  { label: '[Constants]', insert: '[Constants]\nglobal persist \\$${1:myvar} = ${2:0}\n', desc: '전역 변수 선언 섹션' },
+  { label: '[KeyToggle]', insert: '[Key${1:Toggle}]\nkey = ${2:no_modifiers} ${3:VK_F1}\ntype = cycle\n\\$${4:myvar} = ${5:0,1}\n', desc: '키 입력 토글/순환 변수' },
+  { label: '[Present]', insert: '[Present]\nif \\$${1:swapvar} == ${2:1}\n\t$0\nendif\n', desc: '프레임 렌더링 시 조건 분기' },
+  { label: '[TextureOverride]', insert: '[TextureOverride${1:Name}]\nhash = ${2:00000000}\nmatch_priority = ${3:0}\n', desc: '텍스처/버퍼 해시 오버라이드' },
+  { label: '[ShaderOverride]', insert: '[ShaderOverride${1:Name}]\nhash = ${2:0000000000000000}\n', desc: '셰이더 해시 오버라이드' },
+  { label: '[ResourceBuffer]', insert: '[Resource${1:Name}]\ntype = Buffer\nstride = ${2:40}\nfilename = ${3:Meshes/File.buf}\n', desc: '메시 버퍼 리소스 정의' },
+  { label: '[ResourceTexture]', insert: '[Resource${1:Name}]\nfilename = ${2:Textures/File.dds}\n', desc: '텍스처 파일 리소스 정의' },
+  { label: '[CommandList]', insert: '[CommandList${1:Name}]\n$0\n', desc: '재사용 가능한 명령 모음' },
 ];
 
 /** Common DXGI Buffer Formats */
@@ -132,6 +132,7 @@ export function computeSuggestions(
   linePrefix: string,
   lineNumber: number,
   column: number,
+  lineSuffix = '',
 ): SuggestionItem[] {
   // 1. Variable auto-completion: after `$`
   const dollarIndex = linePrefix.lastIndexOf('$');
@@ -217,6 +218,8 @@ export function computeSuggestions(
   const secStartMatch = /^\s*\[([a-zA-Z0-9_]*)$/.exec(linePrefix);
   if (secStartMatch) {
     const startCol = linePrefix.indexOf('[') + 1;
+    // Consume auto-closed trailing `]` right after cursor (e.g. `[cons|]`) so it isn't left behind
+    const endCol = lineSuffix.startsWith(']') ? column + 1 : column;
 
     return SECTION_TEMPLATES.map((tmpl) => ({
       label: tmpl.label,
@@ -225,7 +228,7 @@ export function computeSuggestions(
       insertText: tmpl.insert,
       isSnippet: true,
       startCol,
-      endCol: column,
+      endCol,
     }));
   }
 

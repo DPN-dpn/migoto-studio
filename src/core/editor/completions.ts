@@ -22,9 +22,10 @@ export function registerSmartCompletions() {
     provideCompletionItems(model, position) {
       const lineContent = model.getLineContent(position.lineNumber);
       const linePrefix = lineContent.slice(0, position.column - 1);
+      const lineSuffix = lineContent.slice(position.column - 1);
       const symbols = extractSymbols(model);
 
-      const rawItems = computeSuggestions(symbols, linePrefix, position.lineNumber, position.column);
+      const rawItems = computeSuggestions(symbols, linePrefix, position.lineNumber, position.column, lineSuffix);
       if (rawItems.length === 0) {
         return { suggestions: [] };
       }

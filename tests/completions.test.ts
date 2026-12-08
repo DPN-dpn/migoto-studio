@@ -116,6 +116,31 @@ test('computeSuggestions suggests templates after [', () => {
   assert.equal(suggestions.some((s) => s.label === '[Constants]'), true);
   assert.equal(suggestions.some((s) => s.label === '[TextureOverride]'), true);
   assert.equal(suggestions.some((s) => s.label === '[ResourceBuffer]'), true);
+
+  for (const s of suggestions) {
+    assert.equal(s.insertText.startsWith('['), true, `${s.label} insertText should start with '['`);
+    assert.equal(s.startCol, 1);
+    assert.equal(s.endCol, 2);
+    assert.equal(s.insertText.includes('$$$'), false, `${s.label} should escape literal $ with \\$`);
+  }
+});
+
+test('computeSuggestions consumes auto-closed trailing ] when completing section templates', () => {
+  const model = createMockModel(sampleIni);
+  const symbols = extractSymbols(model);
+
+  // Simulates `[cons|]` where Monaco auto-closed `]` right after the cursor
+  const prefix = '[cons';
+  const suffix = ']';
+  const col = prefix.length + 1; // 6
+  const suggestions = computeSuggestions(symbols, prefix, 4, col, suffix);
+
+  const constants = suggestions.find((s) => s.label === '[Constants]');
+  assert.ok(constants);
+  assert.equal(constants.startCol, 1);
+  assert.equal(constants.endCol, col + 1);
+  assert.equal(constants.insertText.startsWith('[Constants]\n'), true);
+  assert.equal(constants.insertText.includes('\\$${1:myvar}'), true);
 });
 
 test('computeSuggestions suggests DXGI formats after format =', () => {
