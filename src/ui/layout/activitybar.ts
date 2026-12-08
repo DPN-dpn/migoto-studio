@@ -187,6 +187,21 @@ export class ActivityBar {
     }
   }
 
+  /**
+   * 플러그인 재구성 후 이전 사이드바 패널 선택 및 표시 상태를 복원합니다.
+   * 사이드바가 원래 닫혀 있었다면 강제로 열지 않고 활성 패널만 복원합니다.
+   */
+  restorePanel(panel: ActivityPanel, wasVisible: boolean) {
+    this.activePanel = panel;
+    if (wasVisible && !getSettings().showOutline) {
+      updateSettings({ showOutline: true });
+    } else if (!wasVisible && getSettings().showOutline) {
+      updateSettings({ showOutline: false });
+    } else {
+      this.updateActiveUi();
+    }
+  }
+
   toggleSidebar() {
     updateSettings({ showOutline: !getSettings().showOutline });
   }

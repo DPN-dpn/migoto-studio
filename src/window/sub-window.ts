@@ -237,8 +237,16 @@ function ensureFloatingStyles() {
   document.head.appendChild(style);
 }
 
+interface SavedWindowBounds {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
 export class SubWindowManager {
   private activeWindows: Map<string, ActiveWindowItem> = new Map();
+  private lastWindowBounds: Map<string, SavedWindowBounds> = new Map();
   private dockBar: HTMLElement | null = null;
 
   constructor() {
@@ -559,19 +567,27 @@ export class SubWindowManager {
 
     const minW = Math.max(240, options.minWidth ?? 280);
     const minH = Math.max(160, options.minHeight ?? 200);
-    const width = Math.max(minW, options.width ?? 680);
-    const height = Math.max(minH, options.height ?? 540);
+    const savedBounds = this.lastWindowBounds.get(fullId);
+    const width = Math.max(minW, savedBounds?.width ?? options.width ?? 680);
+    const height = Math.max(minH, savedBounds?.height ?? options.height ?? 540);
     const resizable = options.resizable !== false;
 
-    // 윈도우 캐스케이드 배치 계산
+    // 윈도우 위치 계산 (이전 위치 기억 시 우선 복원, 없으면 캐스케이드 배치)
     const viewW = window.innerWidth || 1200;
     const viewH = window.innerHeight || 800;
-    const cascadeOffset = (this.activeWindows.size % 8) * 26;
-    let posX = Math.max(20, Math.round((viewW - width) / 2) + cascadeOffset);
-    let posY = Math.max(40, Math.round((viewH - height) / 2) + cascadeOffset);
+    let posX: number;
+    let posY: number;
+    if (savedBounds) {
+      posX = Math.max(10, Math.min(savedBounds.left, Math.max(10, viewW - width - 10)));
+      posY = Math.max(20, Math.min(savedBounds.top, Math.max(20, viewH - height - 10)));
+    } else {
+      const cascadeOffset = (this.activeWindows.size % 8) * 26;
+      posX = Math.max(20, Math.round((viewW - width) / 2) + cascadeOffset);
+      posY = Math.max(40, Math.round((viewH - height) / 2) + cascadeOffset);
 
-    if (posX + width > viewW) posX = Math.max(10, viewW - width - 20);
-    if (posY + height > viewH) posY = Math.max(40, viewH - height - 20);
+      if (posX + width > viewW) posX = Math.max(10, viewW - width - 20);
+      if (posY + height > viewH) posY = Math.max(40, viewH - height - 20);
+    }
 
     // 플로팅 창 컨테이너 DOM 생성
     const floatingEl = document.createElement('div');
@@ -1149,6 +1165,27 @@ export class SubWindowManager {
         try { currentPipWin.close(); } catch {}
       }
       currentPipWin = null;
+
+      // 닫히기 직전 위치/크기 기억 (재로드 후 같은 ID로 다시 열 때 복원)
+      const savedLeft = parseFloat(floatingEl.style.left);
+      const savedTop = parseFloat(floatingEl.style.top);
+      const savedW = parseFloat(floatingEl.style.width);
+      const savedH = parseFloat(floatingEl.style.height);
+      if (
+        Number.isFinite(savedLeft) &&
+        Number.isFinite(savedTop) &&
+        Number.isFinite(savedW) &&
+        Number.isFinite(savedH) &&
+        savedW > 0 &&
+        savedH > 0
+      ) {
+        this.lastWindowBounds.set(fullId, {
+          left: savedLeft,
+          top: savedTop,
+          width: savedW,
+          height: savedH,
+        });
+      }
 
       floatingEl.remove();
       if (dockChip) {

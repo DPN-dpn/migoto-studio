@@ -323,3 +323,31 @@ export function topologicalSortPlugins(plugins: PluginInstance[]): {
 
   return { sorted, cycles };
 }
+
+/**
+ * Collect the set of plugin IDs affected when the given root plugin IDs are updated/reloaded.
+ * Includes the root IDs themselves and all direct/transitive dependents (plugins that declare
+ * a dependency on any affected plugin). Safely handles circular dependencies.
+ */
+export function collectAffectedPluginIds(
+  rootIds: string[],
+  plugins: Iterable<PluginInstance>,
+): Set<string> {
+  const allPlugins = Array.from(plugins);
+  const affected = new Set<string>(rootIds);
+  const queue = [...rootIds];
+
+  while (queue.length > 0) {
+    const currentId = queue.shift()!;
+    for (const p of allPlugins) {
+      const pId = p.manifest.id;
+      if (affected.has(pId)) continue;
+      if (p.manifest.dependencies && currentId in p.manifest.dependencies) {
+        affected.add(pId);
+        queue.push(pId);
+      }
+    }
+  }
+
+  return affected;
+}

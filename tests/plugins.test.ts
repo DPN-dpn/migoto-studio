@@ -34,6 +34,7 @@ import {
   checkDependency,
   checkAllDependencies,
   topologicalSortPlugins,
+  collectAffectedPluginIds,
 } from '../src/plugins/dependency.ts';
 import { zipSync, strToU8 } from 'fflate';
 import {
@@ -2467,6 +2468,64 @@ test('PluginManager togglePlugin clears error and dependencyErrors when disabled
   assert.equal(pluginInstance.error, undefined);
   assert.equal(pluginInstance.dependencyErrors, undefined);
 });
+
+test('collectAffectedPluginIds collects root and transitive dependents without unrelated plugins', () => {
+  const mk = (id: string, deps?: Record<string, string>) => ({
+    manifest: {
+      id,
+      name: id,
+      version: '1.0.0',
+      description: '',
+      author: '',
+      ...(deps ? { dependencies: deps } : {}),
+    },
+    enabled: true,
+    isBuiltin: false,
+  });
+
+  const plugins = [
+    mk('core-lib'),
+    mk('mid-plugin', { 'core-lib': '>=1.0.0' }),
+    mk('leaf-plugin', { 'mid-plugin': '>=1.0.0' }),
+    mk('unrelated-a'),
+    mk('unrelated-b', { 'unrelated-a': '*' }),
+  ];
+
+  const affected = collectAffectedPluginIds(['core-lib'], plugins);
+  assert.deepEqual(
+    Array.from(affected).sort(),
+    ['core-lib', 'leaf-plugin', 'mid-plugin'],
+    'should include root and all transitive dependents only',
+  );
+  assert.equal(affected.has('unrelated-a'), false);
+  assert.equal(affected.has('unrelated-b'), false);
+});
+
+test('collectAffectedPluginIds safely handles circular dependencies', () => {
+  const mk = (id: string, deps?: Record<string, string>) => ({
+    manifest: {
+      id,
+      name: id,
+      version: '1.0.0',
+      description: '',
+      author: '',
+      ...(deps ? { dependencies: deps } : {}),
+    },
+    enabled: true,
+    isBuiltin: false,
+  });
+
+  const plugins = [
+    mk('alpha', { beta: '*' }),
+    mk('beta', { alpha: '*' }),
+    mk('gamma'),
+  ];
+
+  const affected = collectAffectedPluginIds(['alpha'], plugins);
+  assert.deepEqual(Array.from(affected).sort(), ['alpha', 'beta']);
+  assert.equal(affected.has('gamma'), false);
+});
+
 
 
 

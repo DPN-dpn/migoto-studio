@@ -22,8 +22,6 @@ import {
   registerAllowedVariable,
   registerAllowedUsedResource,
   registerAllowedUsedVariable,
-  clearAllowedVariables,
-  clearAllowedResources,
   isAllowedResource,
   isAllowedVariable,
 } from '../core/lint';
@@ -107,6 +105,7 @@ import {
   checkAllDependencies,
   topologicalSortPlugins,
   parseDependencySpec,
+  collectAffectedPluginIds,
   type DependencyCheckResult,
 } from './dependency';
 
@@ -688,6 +687,10 @@ export class PluginManager {
       } catch {}
     }
 
+    const prevPanel = this.activityBar?.currentPanel;
+    const wasSidebarVisible = this.activityBar?.isSidebarVisible ?? false;
+    const prevPanelWasDynamic = !!prevPanel && this.sidebarViews.has(prevPanel);
+
     for (const p of this.plugins.values()) {
       try {
         p.cleanup?.();
@@ -738,10 +741,113 @@ export class PluginManager {
     this.saveStoredPluginOrder(cleanedOrder);
 
     this.activityBar?.reorderDynamicTabs(this.getPluginOrder());
+    if (prevPanelWasDynamic && prevPanel && this.sidebarViews.has(prevPanel)) {
+      this.activityBar?.restorePanel(prevPanel, wasSidebarVisible);
+    }
     this.notify();
+    this.triggerLint();
 
     // 저장된 GitHub 플러그인들의 최신 릴리스 버전 체크 (백그라운드 비동기)
     this.checkPluginUpdates().catch(() => {});
+  }
+
+  /**
+   * 특정 플러그인을 추가하거나 업데이트할 때 전체 플러그인을 초기화하지 않고,
+   * 해당 플러그인과 직·간접적으로 의존하는 플러그인(영향 범위)만 선별적으로 재구성합니다.
+   * 재구성 대상이 된 플러그인의 사이드바 활성 탭 상태는 재활성화 후 자동 복원됩니다.
+   */
+  private async applyPluginIncremental(
+    newInstance: PluginInstance,
+    options: { isAlreadyInstalled: boolean; prevOrder: string[] },
+  ): Promise<void> {
+    const pluginId = newInstance.manifest.id;
+    const { isAlreadyInstalled, prevOrder } = options;
+
+    // 1. 영향 범위 계산 (신규 설치면 본인만, 기존 업데이트면 본인 + 직·간접 종속자)
+    const affectedIds = isAlreadyInstalled
+      ? collectAffectedPluginIds([pluginId], this.plugins.values())
+      : new Set<string>([pluginId]);
+
+    // 2. 재구성 대상 플러그인의 UI 상태(활성 사이드바 패널) 스냅샷
+    const prevPanel = this.activityBar?.currentPanel;
+    const wasSidebarVisible = this.activityBar?.isSidebarVisible ?? false;
+    const shouldRestorePanel =
+      !!prevPanel &&
+      Array.from(this.sidebarViews.values()).some(
+        (v) => v.id === prevPanel && affectedIds.has(v.pluginId),
+      );
+
+    // 3. 기존 인스턴스 중 영향 범위만 위상 정렬 역순(종속자 → 피종속자)으로 해제
+    const existingAffected: PluginInstance[] = [];
+    for (const id of affectedIds) {
+      const existing = this.plugins.get(id);
+      if (existing) existingAffected.push(existing);
+    }
+    const { sorted: sortedExisting } = topologicalSortPlugins(existingAffected);
+
+    if (sortedExisting.length > 0) {
+      for (const inst of [...sortedExisting].reverse()) {
+        try {
+          inst.cleanup?.();
+        } catch {}
+        inst.cleanup = undefined;
+        inst.instance = undefined;
+        this.pluginApis.delete(inst.manifest.id);
+        this.pluginMenuItems.delete(inst.manifest.id);
+      }
+      if (sortedExisting.length > 1) {
+        appLogger.info(
+          'Plugin',
+          `연관 플러그인 ${sortedExisting.length}개 선별 재구성: ${sortedExisting.map((p) => p.manifest.id).join(', ')}`,
+        );
+      }
+    }
+
+    // 4. 새 플러그인 인스턴스 등록 및 활성화 상태 저장
+    this.plugins.set(pluginId, newInstance);
+    try {
+      const savedStates: Record<string, boolean> = JSON.parse(
+        localStorage.getItem(STORAGE_ENABLED_PLUGINS) || '{}',
+      );
+      savedStates[pluginId] = newInstance.enabled;
+      localStorage.setItem(STORAGE_ENABLED_PLUGINS, JSON.stringify(savedStates));
+    } catch {}
+
+    // 5. 신규 설치인 경우 플러그인 목록 맨 끝에 배치
+    if (!isAlreadyInstalled) {
+      const order = prevOrder.filter((id) => id !== pluginId);
+      order.push(pluginId);
+      for (const id of this.plugins.keys()) {
+        if (!order.includes(id)) {
+          order.push(id);
+        }
+      }
+      this.saveStoredPluginOrder(order);
+    }
+
+    // 6. 영향 범위 중 활성화된 플러그인만 위상 정렬 정순(피종속자 → 종속자)으로 재활성화
+    const affectedAfterUpdate: PluginInstance[] = [];
+    for (const id of affectedIds) {
+      const inst = this.plugins.get(id);
+      if (inst && inst.enabled && inst.scriptContent) {
+        affectedAfterUpdate.push(inst);
+      }
+    }
+    const { sorted: sortedToActivate } = topologicalSortPlugins(affectedAfterUpdate);
+    for (const inst of sortedToActivate) {
+      if (inst.scriptContent && !inst.instance) {
+        await this.loadAndActivateScriptPlugin(inst, inst.scriptContent);
+      }
+    }
+
+    // 7. 사이드바 탭 순서 및 이전 활성 패널 복원
+    this.activityBar?.reorderDynamicTabs(this.getPluginOrder());
+    if (shouldRestorePanel && prevPanel && this.sidebarViews.has(prevPanel)) {
+      this.activityBar?.restorePanel(prevPanel, wasSidebarVisible);
+    }
+
+    this.notify();
+    this.triggerLint();
   }
 
   private async loadDiskPlugins(savedStates: Record<string, boolean>): Promise<void> {
@@ -1052,10 +1158,6 @@ export class PluginManager {
       p.dependencyErrors = undefined;
       this.pluginApis.delete(pluginId);
       this.pluginMenuItems.delete(pluginId);
-      if (this.customLintRules.size === 0) {
-        clearAllowedVariables();
-        clearAllowedResources();
-      }
       appLogger.info('Plugin', `플러그인 비활성화: "${p.manifest.name}"`);
       this.emitLifecycle('deactivated', pluginId, p.manifest);
 
@@ -1169,10 +1271,11 @@ export class PluginManager {
       return null;
     }
 
-    const { manifest, files, manifestJson, scriptContent } = extracted;
+    const { manifest, files, manifestJson, scriptContent, entryPath } = extracted;
     appLogger.info('Plugin', `플러그인 패키지 확인 완료: "${manifest.name}" (ID: ${manifest.id}, v${manifest.version})`);
     const isAlreadyInstalled = this.plugins.has(manifest.id);
     const prevOrder = this.getPluginOrder();
+    let installedPath = manifest.id;
 
     const textFiles: Record<string, string> = {};
     const textDecoder = new TextDecoder('utf-8');
@@ -1186,6 +1289,7 @@ export class PluginManager {
       try {
         const pluginsDir = await platform().getPluginsDir!();
         const baseFolder = `${pluginsDir.replace(/\\/g, '/')}/${manifest.id}`;
+        installedPath = baseFolder;
 
         // 플러그인 업데이트 시 파일명 변경 등으로 인한 구버전 잔여 파일이 남지 않도록 기존 폴더를 먼저 제거 후 재설치
         if (platform().deleteEntry) {
@@ -1209,9 +1313,11 @@ export class PluginManager {
             updateAvailable: false,
             checkedAt: Date.now(),
           };
+          const sourceJson = JSON.stringify(sourceObj, null, 2);
+          textFiles['.github-source.json'] = sourceJson;
           const metaPath = `${baseFolder}/.github-source.json`;
           const encoder = new TextEncoder();
-          await platform().writeBinaryFile!(metaPath, encoder.encode(JSON.stringify(sourceObj, null, 2)));
+          await platform().writeBinaryFile!(metaPath, encoder.encode(sourceJson));
         }
 
         appLogger.info('Plugin', `플러그인 파일 설치 완료: ${baseFolder} (${Object.keys(files).length}개 파일 저장됨)`);
@@ -1263,25 +1369,20 @@ export class PluginManager {
       }
     }
 
-    await this.init();
+    const newInstance: PluginInstance = {
+      manifest,
+      enabled: true,
+      isBuiltin: false,
+      path: installedPath,
+      scriptContent,
+      entryPath,
+      files: textFiles,
+    };
 
-    if (!isAlreadyInstalled) {
-      // 신규 추가된 플러그인은 항상 플러그인 목록의 맨 밑(끝)에 위치하도록 보장
-      const order = prevOrder.filter((id) => id !== manifest.id);
-      order.push(manifest.id);
-      for (const id of this.plugins.keys()) {
-        if (!order.includes(id)) {
-          order.push(id);
-        }
-      }
-      this.saveStoredPluginOrder(order);
-      this.activityBar?.reorderDynamicTabs(order);
-      this.notify();
-    }
-
-    if (!this.isEnabled(manifest.id)) {
-      await this.togglePlugin(manifest.id, true);
-    }
+    await this.applyPluginIncremental(newInstance, {
+      isAlreadyInstalled,
+      prevOrder,
+    });
 
     this.emitLifecycle('installed', manifest.id, manifest);
     return manifest;
@@ -1759,21 +1860,37 @@ export default {
     if (platform().saveDiskPlugin) {
       try {
         const prevOrder = this.getPluginOrder();
-        await platform().saveDiskPlugin!(cleanId, JSON.stringify(manifest, null, 2), starterScript);
+        const manifestJson = JSON.stringify(manifest, null, 2);
+        await platform().saveDiskPlugin!(cleanId, manifestJson, starterScript);
         this.showToast(`플러그인 "${manifest.name}"이(가) 생성되었습니다.`, 'info');
-        await this.init();
 
-        const order = prevOrder.filter((id) => id !== cleanId);
-        order.push(cleanId);
-        for (const id of this.plugins.keys()) {
-          if (!order.includes(id)) {
-            order.push(id);
-          }
+        let installedPath = cleanId;
+        if (platform().kind === 'desktop' && platform().getPluginsDir) {
+          try {
+            const pluginsDir = await platform().getPluginsDir!();
+            installedPath = `${pluginsDir.replace(/\\/g, '/')}/${cleanId}`;
+          } catch {}
         }
-        this.saveStoredPluginOrder(order);
-        this.activityBar?.reorderDynamicTabs(order);
-        this.notify();
 
+        const newInstance: PluginInstance = {
+          manifest,
+          enabled: true,
+          isBuiltin: false,
+          path: installedPath,
+          scriptContent: starterScript,
+          entryPath: 'index.js',
+          files: {
+            'plugin.json': manifestJson,
+            'index.js': starterScript,
+          },
+        };
+
+        await this.applyPluginIncremental(newInstance, {
+          isAlreadyInstalled: false,
+          prevOrder,
+        });
+
+        this.emitLifecycle('installed', cleanId, manifest);
         return true;
       } catch (err) {
         this.showToast(`플러그인 생성 실패: ${err}`, 'error');
