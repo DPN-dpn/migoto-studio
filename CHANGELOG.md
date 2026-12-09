@@ -5,6 +5,8 @@
 ### 신규 기능
 
 ### 기능 개선
+- **설치 프로그램 기본 플러그인 목록 확장**:
+  - Windows 설치 프로그램(NSIS)의 기본 플러그인 선택 항목에 **반투명 주입기** (`DPN-dpn/transparency-for-migoto-studio`) 및 **Copy VB0 주입기** (`DPN-dpn/copy-vb0-for-migoto-studio`) GitHub 플러그인을 추가
 
 ### 버그 수정
 

@@ -515,6 +515,24 @@ LangString secPluginViewer3DDesc ${LANG_ENGLISH} "Downloads and installs the lat
 LangString secPluginViewer3DDownloading ${LANG_KOREAN} "3D 모드 뷰어 플러그인 다운로드 중 (GitHub)..."
 LangString secPluginViewer3DDownloading ${LANG_ENGLISH} "Downloading 3D Mod Viewer plugin from GitHub..."
 
+LangString secPluginTransparency ${LANG_KOREAN} "반투명 주입기 (GitHub)"
+LangString secPluginTransparency ${LANG_ENGLISH} "Transparency Injector (GitHub)"
+
+LangString secPluginTransparencyDesc ${LANG_KOREAN} "GitHub(DPN-dpn/transparency-for-migoto-studio)에서 최신 버전을 내려받아 설치합니다. drawindexed 구문에 CustomShader 또는 TTL 반투명 구문을 세트 단위로 주입·관리합니다."
+LangString secPluginTransparencyDesc ${LANG_ENGLISH} "Downloads and installs the latest version from GitHub (transparency-for-migoto-studio). Injects and manages CustomShader or TTL transparency rules."
+
+LangString secPluginTransparencyDownloading ${LANG_KOREAN} "반투명 주입기 플러그인 다운로드 중 (GitHub)..."
+LangString secPluginTransparencyDownloading ${LANG_ENGLISH} "Downloading Transparency Injector plugin from GitHub..."
+
+LangString secPluginCopyVb0 ${LANG_KOREAN} "Copy VB0 주입기 (GitHub)"
+LangString secPluginCopyVb0 ${LANG_ENGLISH} "Copy VB0 Injector (GitHub)"
+
+LangString secPluginCopyVb0Desc ${LANG_KOREAN} "GitHub(DPN-dpn/copy-vb0-for-migoto-studio)에서 최신 버전을 내려받아 설치합니다. 다른 파츠의 drawindexed 메쉬를 copy vb0 방식으로 대상 섹션에 이동·주입합니다."
+LangString secPluginCopyVb0Desc ${LANG_ENGLISH} "Downloads and installs the latest version from GitHub (copy-vb0-for-migoto-studio). Moves and injects drawindexed meshes using copy vb0."
+
+LangString secPluginCopyVb0Downloading ${LANG_KOREAN} "Copy VB0 주입기 플러그인 다운로드 중 (GitHub)..."
+LangString secPluginCopyVb0Downloading ${LANG_ENGLISH} "Downloading Copy VB0 Injector plugin from GitHub..."
+
 Function .onInit
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   ${IfNot} ${Errors}
@@ -839,6 +857,22 @@ SectionGroup "$(secDefaultPlugins)" SecGroupPlugins
     File /oname=$PLUGINSDIR\download-github-plugin.ps1 "${DOWNLOAD_PLUGIN_SCRIPT}"
     nsExec::Exec 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$PLUGINSDIR\download-github-plugin.ps1" -RepoUrl "https://github.com/DPN-dpn/mod-viewer-for-migoto-studio" -TargetDir "$APPDATA\MigotoStudio\plugins\mod-3d-viewer"'
   SectionEnd
+
+  Section "$(secPluginTransparency)" SecPluginTransparency
+    SetShellVarContext current
+    DetailPrint "$(secPluginTransparencyDownloading)"
+    InitPluginsDir
+    File /oname=$PLUGINSDIR\download-github-plugin.ps1 "${DOWNLOAD_PLUGIN_SCRIPT}"
+    nsExec::Exec 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$PLUGINSDIR\download-github-plugin.ps1" -RepoUrl "https://github.com/DPN-dpn/transparency-for-migoto-studio" -TargetDir "$APPDATA\MigotoStudio\plugins\transparency-injector"'
+  SectionEnd
+
+  Section "$(secPluginCopyVb0)" SecPluginCopyVb0
+    SetShellVarContext current
+    DetailPrint "$(secPluginCopyVb0Downloading)"
+    InitPluginsDir
+    File /oname=$PLUGINSDIR\download-github-plugin.ps1 "${DOWNLOAD_PLUGIN_SCRIPT}"
+    nsExec::Exec 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$PLUGINSDIR\download-github-plugin.ps1" -RepoUrl "https://github.com/DPN-dpn/copy-vb0-for-migoto-studio" -TargetDir "$APPDATA\MigotoStudio\plugins\copy-vb0-injector"'
+  SectionEnd
 SectionGroupEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
@@ -850,6 +884,8 @@ SectionGroupEnd
   !insertmacro MUI_DESCRIPTION_TEXT ${SecPluginLint} $(secPluginLintDesc)
   !insertmacro MUI_DESCRIPTION_TEXT ${SecPluginToggle} $(secPluginToggleDesc)
   !insertmacro MUI_DESCRIPTION_TEXT ${SecPluginViewer3D} $(secPluginViewer3DDesc)
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecPluginTransparency} $(secPluginTransparencyDesc)
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecPluginCopyVb0} $(secPluginCopyVb0Desc)
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Function .onInstSuccess
