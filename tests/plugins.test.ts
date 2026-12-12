@@ -6,7 +6,15 @@ import pythonRunnerPlugin from '../default-plugins/python-runner/index.ts';
 import textureLibraryPlugin from '../default-plugins/texture-library/index.ts';
 import aiAssistantPlugin from '../default-plugins/ai-assistant/index.ts';
 import { splitThinkingContent, detectProviderPreset } from '../default-plugins/ai-assistant/api.ts';
-import { buildPromptContext } from '../default-plugins/ai-assistant/context-builder.ts';
+import { buildPromptContext, buildAttachmentsContext, type SentFileSnapshot } from '../default-plugins/ai-assistant/context-builder.ts';
+import {
+  parseCodeBlockMeta,
+  resolveTargetForCodeBlock,
+  parseMigotoResponseSegments,
+  extractCodeBlocks,
+  applySearchReplacePatch,
+} from '../default-plugins/ai-assistant/message-renderer.ts';
+import { executeAgentTool } from '../default-plugins/ai-assistant/tools.ts';
 import customLintPlugin from '../default-plugins/custom-lint/index.ts';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -22,7 +30,7 @@ import { definePlugin } from '../src/plugins/api.ts';
 import { createUIBuilder, toElement } from '../src/plugins/ui-builder.ts';
 import { renderPluginIcon } from '../src/plugins/types.ts';
 import { formatDisplayKey } from '../src/core/ini/keys.ts';
-import { getSectionRaw, setSectionRaw, parseSectionLines } from '../src/core/ini/ini.ts';
+import { getSectionRaw, setSectionRaw, parseSectionLines, parseIni, classifyIniSection } from '../src/core/ini/ini.ts';
 import {
   normalizePluginPath,
   resolveRelativeSpecifier,
@@ -2547,35 +2555,49 @@ test('AI assistant detectProviderPreset recognizes modern providers', () => {
   assert.equal(detectProviderPreset('http://localhost:1234/v1')?.id, 'lmstudio');
 });
 
-test('AI assistant buildPromptContext supports selection mode and falls back to smart when empty', () => {
+test('AI assistant buildAttachmentsContext skips unchanged file content across turns and re-sends when modified', async () => {
+  let fileContent = 'float4 main() : SV_Target { return 1; }';
   const mockCtx: any = {
-    workspace: { getCurrentFile: () => ({ name: 'mod.ini', path: '/mod.ini', location: 'disk' }) },
+    workspace: {
+      getCurrentFile: () => ({ name: 'shader.hlsl', path: '/shader.hlsl', location: 'disk' }),
+      readTextFile: async () => fileContent,
+    },
     editor: {
-      getText: () => '[Constants]\nglobal $a = 0\n\n[Present]\nif $a == 1\nendif\n',
-      getSelectedText: () => 'if $a == 1\nendif',
+      getText: () => fileContent,
+      getSelectedText: () => '',
       getCursor: () => ({ lineNumber: 1, column: 1 }),
     },
     ini: {
-      parse: () => ({
-        sections: [
-          { name: 'Constants', startLine: 1, endLine: 2, properties: {}, variables: { $a: '0' }, fullText: '[Constants]\nglobal $a = 0' },
-        ],
-        getSection: (name: string) =>
-          name === 'Constants'
-            ? { name: 'Constants', startLine: 1, endLine: 2, properties: {}, variables: { $a: '0' }, fullText: '[Constants]\nglobal $a = 0' }
-            : undefined,
-      }),
-      classifySection: () => 'constants',
+      parse: () => ({ sections: [], getSection: () => undefined }),
+      classifySection: () => 'other',
     },
   };
 
-  const selRes = buildPromptContext(mockCtx, '설명해줘', 'selection');
-  assert.equal(selRes.promptText.includes('선택 코드 집중 컨텍스트'), true);
-  assert.equal(selRes.promptText.includes('if $a == 1'), true);
+  const attachments = [{ key: '/shader.hlsl', name: 'shader.hlsl', path: '/shader.hlsl' }];
+  const sent = new Map<string, SentFileSnapshot>();
 
-  mockCtx.editor.getSelectedText = () => '';
-  const fallbackRes = buildPromptContext(mockCtx, '설명해줘', 'selection');
-  assert.equal(fallbackRes.detail.includes('선택 영역 없음'), true);
+  // 1st turn: sends full content
+  const turn1 = await buildAttachmentsContext(mockCtx, '설명해줘', 'smart', attachments, sent);
+  assert.equal(turn1.promptText.includes('float4 main()'), true);
+  assert.equal(turn1.reusedCount, 0);
+  for (const [k, v] of turn1.updatedSnapshots.entries()) sent.set(k, v);
+
+  // 2nd turn (unchanged): skips duplicate code body to save tokens
+  const turn2 = await buildAttachmentsContext(mockCtx, '알파값만 수정해줘', 'smart', attachments, sent);
+  assert.equal(turn2.promptText.includes('float4 main()'), false);
+  assert.equal(turn2.promptText.includes('이전 대화에서 전달한 내용과 동일'), true);
+  assert.equal(turn2.reusedCount, 1);
+
+  // 3rd turn (modified): re-sends updated code
+  fileContent = 'float4 main() : SV_Target { return float4(1,1,1,0.5); }';
+  const turn3 = await buildAttachmentsContext(mockCtx, '수정 확인해줘', 'smart', attachments, sent);
+  assert.equal(turn3.promptText.includes('0.5'), true);
+  assert.equal(turn3.reusedCount, 0);
+
+  // Empty attachments: sends prompt + lightweight workspace hint without file body
+  const turnEmpty = await buildAttachmentsContext(mockCtx, '안녕', 'smart', [], sent);
+  assert.equal(turnEmpty.promptText.startsWith('안녕'), true);
+  assert.equal(turnEmpty.promptText.includes('float4 main()'), false);
 });
 
 test('AI assistant buildPromptContext includes full code for non-INI files like HLSL in smart mode', () => {
@@ -2596,7 +2618,256 @@ test('AI assistant buildPromptContext includes full code for non-INI files like 
   const smartRes = buildPromptContext(mockCtx, '이 셰이더 설명해줘', 'smart');
   assert.equal(smartRes.promptText.includes('```hlsl'), true);
   assert.equal(smartRes.promptText.includes('float4 main'), true);
-  assert.equal(smartRes.detail.includes('전체 첨부'), true);
+  assert.equal(smartRes.detail.includes('RobinSheerFabric.hlsl'), true);
+});
+
+test('AI assistant resolves HLSL code block to attached HLSL file even when INI tab is active', () => {
+  const mockCtx: any = {
+    workspace: {
+      getCurrentFile: () => ({ name: 'mod.ini', path: '/mod/mod.ini', location: 'disk' }),
+      getOpenTabs: () => [
+        { id: 'tab-ini', title: 'mod.ini', path: '/mod/mod.ini', isDirty: false, kind: 'text', isActive: true },
+        { id: 'tab-hlsl', title: 'RobinSheerFabric.hlsl', path: '/mod/RobinSheerFabric.hlsl', isDirty: false, kind: 'text', isActive: false },
+      ],
+    },
+  };
+  const attached = [
+    { key: '/mod/mod.ini', name: 'mod.ini', path: '/mod/mod.ini' },
+    { key: '/mod/robinsheerfabric.hlsl', name: 'RobinSheerFabric.hlsl', path: '/mod/RobinSheerFabric.hlsl' },
+  ];
+
+  // Case 1: explicit fence header ```hlsl:RobinSheerFabric.hlsl
+  const meta1 = parseCodeBlockMeta('hlsl:RobinSheerFabric.hlsl', '', 'float4 main() : SV_Target { return 1; }');
+  assert.equal(meta1.lang, 'hlsl');
+  assert.equal(meta1.fileHint, 'RobinSheerFabric.hlsl');
+  const target1 = resolveTargetForCodeBlock(mockCtx, meta1, attached);
+  assert.equal(target1.name, 'RobinSheerFabric.hlsl');
+  assert.equal(target1.tabId, 'tab-hlsl');
+  assert.equal(target1.isCurrentActive, false);
+
+  // Case 2: only language tag ```hlsl (no filename hint) -> matches attached HLSL file instead of active INI
+  const meta2 = parseCodeBlockMeta('hlsl', '', 'float4 main() : SV_Target { return 1; }');
+  const target2 = resolveTargetForCodeBlock(mockCtx, meta2, attached);
+  assert.equal(target2.name, 'RobinSheerFabric.hlsl');
+  assert.equal(target2.mismatchWarning, undefined);
+
+  // Case 3: HLSL block when only INI is open and no HLSL attached -> sets mismatchWarning
+  const iniOnlyCtx: any = {
+    workspace: {
+      getCurrentFile: () => ({ name: 'mod.ini', path: '/mod/mod.ini', location: 'disk' }),
+      getOpenTabs: () => [
+        { id: 'tab-ini', title: 'mod.ini', path: '/mod/mod.ini', isDirty: false, kind: 'text', isActive: true },
+      ],
+    },
+  };
+  const target3 = resolveTargetForCodeBlock(iniOnlyCtx, meta2, [{ key: '/mod/mod.ini', name: 'mod.ini', path: '/mod/mod.ini' }]);
+  assert.equal(target3.mismatchWarning, true);
+});
+
+test('AI assistant smart mode extracts relevant INI sections by body keywords, sibling filename, and 1-hop references', async () => {
+  const fillerResources = Array.from({ length: 65 }, (_, i) =>
+    `[ResourceDummy${i}]\ntype = Buffer\nstride = 40\nfilename = Meshes/Dummy${i}.buf\n`,
+  ).join('\n');
+
+  const bigIni = [
+    '[Constants]',
+    'global $sheer = 1',
+    '',
+    fillerResources,
+    '[TextureOverrideDress]',
+    'hash = 11223344',
+    'if $sheer == 1',
+    '  run = CustomShaderRobinSheer',
+    'endif',
+    '',
+    '[CustomShaderRobinSheer]',
+    'ps = RobinSheerFabric.hlsl',
+    'blend = ADD SRC_ALPHA INV_SRC_ALPHA',
+    'drawindexed = 1234, 0, 0',
+    '',
+  ].join('\n');
+
+  const parsedDoc = parseIni(bigIni);
+  const mockCtx: any = {
+    workspace: {
+      getCurrentFile: () => ({ name: 'mod.ini', path: '/mod/mod.ini', location: 'disk' }),
+      readTextFile: async (p: string) => (p.endsWith('.hlsl') ? 'float4 main():SV_Target{return 1;}' : bigIni),
+    },
+    editor: {
+      getText: () => bigIni,
+      getSelectedText: () => '',
+      getCursor: () => ({ lineNumber: 1, column: 1 }),
+    },
+    ini: {
+      parse: (t: string) => parseIni(t),
+      classifySection: (n: string) => classifyIniSection(n),
+    },
+  };
+
+  assert.ok(parsedDoc.sections.length > 60);
+  const res = await buildAttachmentsContext(
+    mockCtx,
+    '반투명 셰이더 알파 블렌드 조정해줘',
+    'smart',
+    [
+      { key: '/mod/mod.ini', name: 'mod.ini', path: '/mod/mod.ini' },
+      { key: '/mod/robinsheerfabric.hlsl', name: 'RobinSheerFabric.hlsl', path: '/mod/RobinSheerFabric.hlsl' },
+    ],
+    new Map(),
+  );
+
+  // Must include the shader section, the override that calls it, and Constants (not just the first section!)
+  assert.equal(res.promptText.includes('[CustomShaderRobinSheer]'), true);
+  assert.equal(res.promptText.includes('[TextureOverrideDress]'), true);
+  assert.equal(res.promptText.includes('[Constants]'), true);
+  // Should omit unrelated dummy resource bodies to save tokens
+  assert.equal(res.promptText.includes('filename = Meshes/Dummy50.buf'), false);
+});
+
+test('AI assistant parses structured <migoto-edit> comments and multi-file actions including streaming partial tags', () => {
+  const response = [
+    '셰이더 알파값과 INI 블렌드 설정을 함께 수정했습니다.',
+    '',
+    '<migoto-edit file="RobinSheerFabric.hlsl" mode="replace" summary="알파값 0.72로 조정">',
+    'float4 main() : SV_TARGET {',
+    '  return float4(1, 1, 1, 0.72);',
+    '}',
+    '</migoto-edit>',
+    '',
+    '<migoto-edit file="mod.ini" mode="merge" summary="블렌드 모드 업데이트">',
+    '[CustomShaderRobinSheer]',
+    'ps = RobinSheerFabric.hlsl',
+    '</migoto-edit>',
+  ].join('\n');
+
+  const segments = parseMigotoResponseSegments(response, false);
+  assert.equal(segments.length, 3);
+  assert.equal(segments[0].type, 'comment');
+  assert.equal(segments[1].type, 'edit');
+  if (segments[1].type === 'edit') {
+    assert.equal(segments[1].action.file, 'RobinSheerFabric.hlsl');
+    assert.equal(segments[1].action.mode, 'replace');
+    assert.equal(segments[1].action.summary, '알파값 0.72로 조정');
+    assert.equal(segments[1].action.code.includes('0.72'), true);
+  }
+  assert.equal(segments[2].type, 'edit');
+  if (segments[2].type === 'edit') {
+    assert.equal(segments[2].action.file, 'mod.ini');
+    assert.equal(segments[2].action.mode, 'merge');
+  }
+
+  const actions = extractCodeBlocks(response);
+  assert.equal(actions.length, 2);
+  assert.equal(actions[0].meta.fileHint, 'RobinSheerFabric.hlsl');
+  assert.equal(actions[0].meta.explicitMode, 'replace');
+  assert.equal(actions[1].meta.fileHint, 'mod.ini');
+  assert.equal(actions[1].meta.explicitMode, 'merge');
+
+  // Streaming incomplete tag
+  const partial = '설명 중...\n<migoto-edit file="RobinSheerFabric.hlsl" mode="replace" summary="작업 중">\nfloat4 main()';
+  const streamSegs = parseMigotoResponseSegments(partial, true);
+  assert.equal(streamSegs.length, 2);
+  assert.equal(streamSegs[1].type, 'edit');
+  if (streamSegs[1].type === 'edit') {
+    assert.equal(streamSegs[1].isIncomplete, true);
+    assert.equal(streamSegs[1].action.file, 'RobinSheerFabric.hlsl');
+  }
+});
+
+test('AI assistant applySearchReplacePatch applies multi-block search/replace patches accurately', () => {
+  const src = [
+    'float4 main() : SV_TARGET {',
+    '  float alpha = 0.64;',
+    '  float diffuse = 0.72;',
+    '  return float4(diffuse, diffuse, diffuse, alpha);',
+    '}',
+  ].join('\n');
+
+  const patch = [
+    '<<<<<<< SEARCH',
+    '  float alpha = 0.64;',
+    '=======',
+    '  float alpha = 0.78;',
+    '>>>>>>> REPLACE',
+    '<<<<<<< SEARCH',
+    '  float diffuse = 0.72;',
+    '=======',
+    '  float diffuse = 0.85;',
+    '>>>>>>> REPLACE',
+  ].join('\n');
+
+  const res = applySearchReplacePatch(src, patch);
+  assert.equal(res.appliedCount, 2);
+  assert.equal(res.failedCount, 0);
+  assert.equal(res.newText.includes('float alpha = 0.78;'), true);
+  assert.equal(res.newText.includes('float diffuse = 0.85;'), true);
+});
+
+test('AI assistant executeAgentTool reads INI sections, file lines, and searches workspace', async () => {
+  const iniText = '[Constants]\nglobal $x = 1\n\n[CustomShaderTest]\nps = test.hlsl\n';
+  const hlslText = 'line1\nline2\nline3\n';
+  const mockCtx: any = {
+    workspace: {
+      getCurrentFile: () => ({ name: 'mod.ini', path: '/mod/mod.ini', location: 'disk' }),
+      getOpenTabs: () => [
+        { id: 't1', title: 'mod.ini', path: '/mod/mod.ini', kind: 'text', isDirty: false, isActive: true },
+        { id: 't2', title: 'test.hlsl', path: '/mod/test.hlsl', kind: 'text', isDirty: false, isActive: false },
+      ],
+      readTextFile: async (p: string) => (p.includes('hlsl') ? hlslText : iniText),
+      search: async (q: string) => [{ fileName: 'mod.ini', filePath: '/mod/mod.ini', line: 5, column: 1, lineContent: `ps = ${q}`, matchedText: q }],
+    },
+    editor: { getText: () => iniText },
+    ini: { parse: (t: string) => parseIni(t), classifySection: (n: string) => classifyIniSection(n) },
+  };
+  const attached = [
+    { key: '/mod/mod.ini', name: 'mod.ini', path: '/mod/mod.ini' },
+    { key: '/mod/test.hlsl', name: 'test.hlsl', path: '/mod/test.hlsl' },
+  ];
+
+  const r1 = await executeAgentTool(mockCtx, 'read_ini_section', JSON.stringify({ sectionName: 'CustomShaderTest' }), attached);
+  assert.equal(r1.log.ok, true);
+  assert.equal(r1.content.includes('ps = test.hlsl'), true);
+
+  const r2 = await executeAgentTool(mockCtx, 'read_file_lines', JSON.stringify({ file: 'test.hlsl', startLine: 2, endLine: 3 }), attached);
+  assert.equal(r2.log.ok, true);
+  assert.equal(r2.content.includes('2: line2'), true);
+
+  const r3 = await executeAgentTool(mockCtx, 'search_workspace', JSON.stringify({ query: 'test.hlsl' }), attached);
+  assert.equal(r3.log.ok, true);
+  assert.equal(r3.content.includes('mod.ini:5'), true);
+});
+
+test('AI assistant includes deduplicated workspace map when no files are attached and parses mode="create"', async () => {
+  const mockCtx: any = {
+    workspace: {
+      getCurrentFolder: () => 'C:/Mods/Robin',
+      getCurrentFile: () => ({ name: 'mod.ini', path: 'C:/Mods/Robin/mod.ini', location: 'disk' }),
+      getOpenTabs: () => [{ id: 't1', title: 'mod.ini', path: 'C:/Mods/Robin/mod.ini', kind: 'text', isDirty: false, isActive: true }],
+      findFiles: async () => ['C:/Mods/Robin/mod.ini', 'C:/Mods/Robin/Shaders/Sheer.hlsl'],
+    },
+    editor: { getText: () => '' },
+    ini: { parse: () => ({ sections: [], getSection: () => undefined }), classifySection: () => 'other' },
+  };
+  const sent = new Map<string, SentFileSnapshot>();
+
+  // 1st turn with no attachments -> includes lightweight workspace map
+  const t1 = await buildAttachmentsContext(mockCtx, '셰이더 찾아줘', 'smart', [], sent);
+  assert.equal(t1.promptText.includes('Shaders/Sheer.hlsl'), true);
+  for (const [k, v] of t1.updatedSnapshots.entries()) sent.set(k, v);
+
+  // 2nd turn with no changes -> skips duplicate workspace map
+  const t2 = await buildAttachmentsContext(mockCtx, '알파값 낮춰줘', 'smart', [], sent);
+  assert.equal(t2.promptText, '알파값 낮춰줘');
+
+  // mode="create" parsed cleanly and excluded from auto-review
+  const createResp = '새 셰이더 파일을 생성합니다.\n<migoto-edit file="Shaders/NewSheer.hlsl" mode="create" summary="신규 반투명 셰이더">\nfloat4 main():SV_TARGET{return 1;}\n</migoto-edit>';
+  const segs = parseMigotoResponseSegments(createResp, false);
+  assert.equal(segs[1].type, 'edit');
+  if (segs[1].type === 'edit') {
+    assert.equal(segs[1].action.mode, 'create');
+    assert.equal(segs[1].action.file, 'Shaders/NewSheer.hlsl');
+  }
+  assert.equal(extractCodeBlocks(createResp).length, 0, 'mode="create" should require explicit user click');
 });
 
 

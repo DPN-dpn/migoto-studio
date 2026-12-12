@@ -1,4 +1,6 @@
 import type { PluginContext } from '../../src/plugins/types.ts';
+import type { AttachedFileItem } from './context-builder.ts';
+import { AGENT_TOOLS, executeAgentTool, type AgentToolDefinition, type AgentToolLog } from './tools.ts';
 
 export interface ModelOption {
   name: string;
@@ -141,20 +143,62 @@ export const SYSTEM_PROMPT = `당신은 3DMigoto 및 XXMI(ZZMI, SRMI, GIMI, WWMI
    - ZZMI: CommandList\\ZZMI\\SetTextures, Resource\\ZZMI\\..., CommandListSkinTexture, TTL 투명도 라이브러리($\\TTL\\alpha, $\\TTL\\_1, CommandList\\TTL\\Draw, Resource\\TTL\\TransparencyTex)는 정상 구문입니다.
    - SRMI: $\\SRMI\\vertex_count, Resource\\SRMI\\PositionBuffer, Resource\\SRMI\\BlendBuffer 등은 정상 구문입니다.
 
-[중요 작성 규칙]
-1. 파일 전체 코드를 처음부터 끝까지 반복 출력하지 마십시오.
-2. 새로 생성하거나 수정할 특정 섹션([Constants], [KeyToggle], [TextureOverride...], [CommandList...], [Resource...] 등) 단위만 마크다운 \`\`\`ini 코드 \`\`\` 블록으로 작성하십시오.
-3. 에디터가 해당 섹션만 찾아 Diff 리뷰 또는 제자리(in-place) 스마트 병합하므로, 변경이 필요한 섹션은 생략 없이 온전하게 작성해야 합니다.
-4. 설명은 핵심 위주로 명확하고 간결하게 한국어로 작성하십시오.`;
+[도구 사용 원칙 (Agent Tool Calling)]
+- 사용자가 파일을 따로 첨부하지 않았더라도 열려 있는 모드 폴더(워크스페이스)에서 정보를 찾아 작업할 수 있습니다. list_workspace_files, search_workspace, list_ini_sections, read_ini_section, read_file_lines 도구를 적극 호출해 실제 파일과 섹션 원문을 확인한 뒤 답변하십시오.
+- 이미 프롬프트에 원문이 포함된 경우에는 불필요하게 같은 내용을 다시 읽지 말고 바로 답변하십시오.
+
+[응답 형식 및 작업 프로토콜 (필수 준수)]
+당신의 응답은 (1) 사용자에게 설명하는 한국어 코멘트와 (2) 에디터가 실행할 구조화된 편집 블록으로 구성됩니다.
+1. 사용자 코멘트:
+   - 변경 이유, 동작 원리, 주의사항 등을 태그 바깥에 간결하고 친절한 한국어 마크다운으로 작성하십시오.
+2. 파일 수정/생성 코드 (반드시 <migoto-edit> 태그 사용):
+   - 에디터에 반영할 실제 파일 수정 코드는 일반 마크다운 코드 블록 대신 아래 형식의 <migoto-edit> 블록으로 작성하십시오.
+   - 속성 설명:
+     * file: 수정할 정확한 파일명 (첨부된 파일명과 정확히 일치해야 함. 예: "RobinSheerFabric.hlsl", "mod.ini")
+     * mode:
+       - "merge": .ini 파일의 특정 섹션만 스마트 병합/추가할 때 사용 (변경이 필요한 섹션만 온전하게 작성)
+       - "patch": 긴 파일(.hlsl, .py, .ini 등)에서 일부 구간만 정밀 수정할 때 사용 (아래 SEARCH/REPLACE 블록 형식 사용, 여러 블록 연속 작성 가능)
+       - "replace": 짧은 비-INI 파일 전체를 교체할 때 사용
+       - "create": 워크스페이스 폴더에 아직 존재하지 않는 새 파일(.hlsl, .ini 등)을 새로 만들 때 사용 (file에 상대 경로 지정, 예: "Shaders/Sheer.hlsl")
+     * summary: 이 편집이 무엇을 변경하는지 한 줄 한국어 요약
+   - patch 예시:
+     <migoto-edit file="RobinSheerFabric.hlsl" mode="patch" summary="천 재질 알파값 및 그레이징 효과 조정">
+     <<<<<<< SEARCH
+     float alpha=0.64+0.04*grazing*grazing;
+     =======
+     float alpha=0.72+0.06*grazing*grazing;
+     >>>>>>> REPLACE
+     </migoto-edit>
+   - merge 예시:
+     <migoto-edit file="mod.ini" mode="merge" summary="CustomShaderRobinSheer 블렌드 설정 변경">
+     [CustomShaderRobinSheer]
+     ps = RobinSheerFabric.hlsl
+     </migoto-edit>
+3. <migoto-edit> 태그 안에는 마크다운 백틱(\`\`\`)을 넣지 말고 순수 코드(또는 patch의 경우 SEARCH/REPLACE 블록)만 작성하십시오.
+4. 코드 수정이 필요 없는 단순 질의응답이나 개념 설명일 때는 <migoto-edit> 태그 없이 코멘트만 작성하십시오.`;
+
+export interface ToolCallItem {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
 
 export interface ChatMessage {
-  role: 'system' | 'user' | 'assistant';
-  content: string;
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: string | null;
+  tool_calls?: ToolCallItem[];
+  tool_call_id?: string;
+  name?: string;
 }
 
 export interface AiChatResponse {
   content: string;
   reasoning: string;
+  toolCalls?: ToolCallItem[];
+  toolLogs?: AgentToolLog[];
 }
 
 export function splitThinkingContent(rawText: string): { content: string; reasoning: string } {
@@ -266,8 +310,11 @@ export interface SendAiOptions {
   model: string;
   userPromptWithContext: string;
   history?: ChatMessage[];
+  attachedFiles?: AttachedFileItem[];
+  enableTools?: boolean;
   signal: AbortSignal;
   onDelta?: (accumulatedContent: string, accumulatedReasoning: string) => void;
+  onToolActivity?: (phase: 'start' | 'done', toolName: string, detail: string) => void;
   onRetryStep?: (attempt: number, maxRetries: number, waitSec: number, reason: string) => void;
   onRetryWaitDone?: (attempt: number, maxRetries: number) => void;
 }
@@ -287,26 +334,32 @@ function parseErrorText(errText: string): string {
   return errText;
 }
 
-export async function callAiChatApi(options: SendAiOptions): Promise<AiChatResponse> {
+async function callSingleChatTurn(params: {
+  context: PluginContext;
+  apiUrl: string;
+  apiKey: string;
+  model: string;
+  messages: ChatMessage[];
+  tools?: AgentToolDefinition[];
+  signal: AbortSignal;
+  onDelta?: (accumulatedContent: string, accumulatedReasoning: string) => void;
+  onRetryStep?: (attempt: number, maxRetries: number, waitSec: number, reason: string) => void;
+  onRetryWaitDone?: (attempt: number, maxRetries: number) => void;
+}): Promise<AiChatResponse> {
   const {
     context,
     apiUrl,
     apiKey,
     model,
-    userPromptWithContext,
-    history = [],
+    messages,
+    tools,
     signal,
     onDelta,
     onRetryStep,
     onRetryWaitDone,
-  } = options;
+  } = params;
 
   const headers = buildAuthHeaders(apiUrl, apiKey);
-  const messages: ChatMessage[] = [
-    { role: 'system', content: SYSTEM_PROMPT },
-    ...history,
-    { role: 'user', content: userPromptWithContext },
-  ];
 
   // Reasoning models (o1/o3/o4, deepseek-reasoner) may reject custom temperature
   const isReasoningModel = /^(?:o[134](?:-|$)|deepseek-reasoner)/i.test(model);
@@ -318,13 +371,13 @@ export async function callAiChatApi(options: SendAiOptions): Promise<AiChatRespo
   if (!isReasoningModel) {
     requestBody.temperature = 0.3;
   }
+  if (tools && tools.length > 0) {
+    requestBody.tools = tools;
+    requestBody.tool_choice = 'auto';
+  }
 
   const maxRetries = 2;
   let attempt = 0;
-
-  context.logger?.info(
-    `AI 스트리밍 요청 전송: 모델=${model}, 히스토리=${history.length}개, 엔드포인트=${apiUrl}`,
-  );
 
   while (attempt <= maxRetries) {
     attempt++;
@@ -360,26 +413,41 @@ export async function callAiChatApi(options: SendAiOptions): Promise<AiChatRespo
 
       const contentType = (res.headers.get('content-type') || '').toLowerCase();
 
-      // Non-streaming JSON fallback (for proxies/endpoints that ignore stream: true)
+      // Non-streaming JSON fallback
       if (!res.body || (contentType.includes('application/json') && !contentType.includes('event-stream'))) {
         const replyData: any = await res.json();
         const msg = replyData?.choices?.[0]?.message;
         const rawContent = msg?.content || '';
         const rawReasoning = msg?.reasoning_content || msg?.reasoning || '';
+        const toolCalls: ToolCallItem[] | undefined = Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0
+          ? msg.tool_calls.map((tc: any, i: number) => ({
+              id: tc.id || `call_${Date.now()}_${i}`,
+              type: 'function' as const,
+              function: {
+                name: tc.function?.name || '',
+                arguments: typeof tc.function?.arguments === 'string'
+                  ? tc.function.arguments
+                  : JSON.stringify(tc.function?.arguments || {}),
+              },
+            }))
+          : undefined;
+
         const split = splitThinkingContent(rawContent);
         const finalReasoning = [rawReasoning, split.reasoning].filter(Boolean).join('\n\n').trim();
-        const finalContent = split.content || '(응답 없음)';
-        onDelta?.(finalContent, finalReasoning);
-        context.logger?.info(`AI 응답 수신 완료 (JSON, 길이: ${finalContent.length}자)`);
-        return { content: finalContent, reasoning: finalReasoning };
+        const finalContent = split.content || (toolCalls ? '' : '(응답 없음)');
+        if (!toolCalls && finalContent) {
+          onDelta?.(finalContent, finalReasoning);
+        }
+        return { content: finalContent, reasoning: finalReasoning, toolCalls };
       }
 
-      // SSE Streaming parser
+      // SSE Streaming parser (supports text, reasoning_content, and incremental tool_calls)
       const reader = res.body.getReader();
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
       let rawContentAcc = '';
       let rawReasoningAcc = '';
+      const toolCallsMap = new Map<number, ToolCallItem>();
 
       while (true) {
         const { done, value } = await reader.read();
@@ -393,7 +461,7 @@ export async function callAiChatApi(options: SendAiOptions): Promise<AiChatRespo
         const lines = buffer.split(/\r?\n/);
         buffer = lines.pop() ?? '';
 
-        let updated = false;
+        let textUpdated = false;
         for (const line of lines) {
           const trimmed = line.trim();
           if (!trimmed || trimmed.startsWith(':')) continue;
@@ -409,7 +477,7 @@ export async function callAiChatApi(options: SendAiOptions): Promise<AiChatRespo
 
             if (typeof delta.content === 'string' && delta.content.length > 0) {
               rawContentAcc += delta.content;
-              updated = true;
+              textUpdated = true;
             }
             const rChunk =
               typeof delta.reasoning_content === 'string'
@@ -419,25 +487,51 @@ export async function callAiChatApi(options: SendAiOptions): Promise<AiChatRespo
                   : '';
             if (rChunk.length > 0) {
               rawReasoningAcc += rChunk;
-              updated = true;
+              textUpdated = true;
+            }
+
+            if (Array.isArray(delta.tool_calls)) {
+              for (const tcDelta of delta.tool_calls) {
+                const idx = typeof tcDelta.index === 'number' ? tcDelta.index : toolCallsMap.size;
+                let entry = toolCallsMap.get(idx);
+                if (!entry) {
+                  entry = {
+                    id: tcDelta.id || `call_${Date.now()}_${idx}`,
+                    type: 'function',
+                    function: { name: '', arguments: '' },
+                  };
+                  toolCallsMap.set(idx, entry);
+                }
+                if (tcDelta.id) entry.id = tcDelta.id;
+                if (tcDelta.function?.name) entry.function.name += tcDelta.function.name;
+                if (tcDelta.function?.arguments) entry.function.arguments += tcDelta.function.arguments;
+              }
             }
           } catch {
             // Ignore malformed partial JSON chunk
           }
         }
 
-        if (updated && onDelta) {
+        if (textUpdated && onDelta) {
           const split = splitThinkingContent(rawContentAcc);
           const combinedReasoning = [rawReasoningAcc, split.reasoning].filter(Boolean).join('\n\n').trim();
           onDelta(split.content, combinedReasoning);
         }
       }
 
+      const assembledToolCalls = Array.from(toolCallsMap.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([, item]) => item)
+        .filter((tc) => Boolean(tc.function.name));
+
       const split = splitThinkingContent(rawContentAcc);
       const finalReasoning = [rawReasoningAcc, split.reasoning].filter(Boolean).join('\n\n').trim();
-      const finalContent = split.content || '(응답 없음)';
-      context.logger?.info(`AI 스트리밍 수신 완료 (길이: ${finalContent.length}자)`);
-      return { content: finalContent, reasoning: finalReasoning };
+      const finalContent = split.content || (assembledToolCalls.length > 0 ? '' : '(응답 없음)');
+      return {
+        content: finalContent,
+        reasoning: finalReasoning,
+        toolCalls: assembledToolCalls.length > 0 ? assembledToolCalls : undefined,
+      };
     } catch (err: any) {
       if (signal.aborted) {
         throw err;
@@ -453,4 +547,147 @@ export async function callAiChatApi(options: SendAiOptions): Promise<AiChatRespo
   }
 
   return { content: '(응답 없음)', reasoning: '' };
+}
+
+export async function callAiChatApi(options: SendAiOptions): Promise<AiChatResponse> {
+  const {
+    context,
+    apiUrl,
+    apiKey,
+    model,
+    userPromptWithContext,
+    history = [],
+    attachedFiles = [],
+    enableTools = true,
+    signal,
+    onDelta,
+    onToolActivity,
+    onRetryStep,
+    onRetryWaitDone,
+  } = options;
+
+  const messages: ChatMessage[] = [
+    { role: 'system', content: SYSTEM_PROMPT },
+    ...history,
+    { role: 'user', content: userPromptWithContext },
+  ];
+
+  const MAX_TOOL_ROUNDS = 6;
+  const toolLogs: AgentToolLog[] = [];
+  let toolsEnabled = enableTools;
+  const reasoningParts: string[] = [];
+
+  context.logger?.info(
+    `AI 에이전트 요청 전송: 모델=${model}, 히스토리=${history.length}개, 도구=${toolsEnabled ? 'ON' : 'OFF'}`,
+  );
+
+  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+    let turnRes: AiChatResponse;
+    try {
+      turnRes = await callSingleChatTurn({
+        context,
+        apiUrl,
+        apiKey,
+        model,
+        messages,
+        tools: toolsEnabled ? AGENT_TOOLS : undefined,
+        signal,
+        onDelta,
+        onRetryStep,
+        onRetryWaitDone,
+      });
+    } catch (err: any) {
+      const msg = String(err?.message || err);
+      // 일부 모델/로컬 Ollama 모델이 tools 파라미터를 지원하지 않는 경우 자동으로 도구 없이 폴백 재시도
+      const isToolsUnsupported =
+        toolsEnabled &&
+        round === 0 &&
+        /API 오류 \((?:400|404|422)\)/i.test(msg) &&
+        /tool|function|unsupported|not support/i.test(msg);
+
+      if (isToolsUnsupported) {
+        context.logger?.info(`모델(${model})이 Tool Calling을 지원하지 않아 일반 모드로 자동 폴백합니다.`);
+        toolsEnabled = false;
+        turnRes = await callSingleChatTurn({
+          context,
+          apiUrl,
+          apiKey,
+          model,
+          messages,
+          tools: undefined,
+          signal,
+          onDelta,
+          onRetryStep,
+          onRetryWaitDone,
+        });
+      } else {
+        throw err;
+      }
+    }
+
+    if (turnRes.reasoning) {
+      reasoningParts.push(turnRes.reasoning);
+    }
+
+    // 최종 답변 수신 완료 (도구 호출 없음)
+    if (!turnRes.toolCalls || turnRes.toolCalls.length === 0) {
+      context.logger?.info(
+        `AI 응답 완료 (길이: ${turnRes.content.length}자, 도구 호출: ${toolLogs.length}회)`,
+      );
+      return {
+        content: turnRes.content,
+        reasoning: reasoningParts.join('\n\n').trim(),
+        toolLogs: toolLogs.length > 0 ? toolLogs : undefined,
+      };
+    }
+
+    // 모델이 요청한 도구 실행 후 결과를 messages에 추가해 다음 라운드 진행
+    messages.push({
+      role: 'assistant',
+      content: turnRes.content || null,
+      tool_calls: turnRes.toolCalls,
+    });
+
+    for (const tc of turnRes.toolCalls) {
+      if (signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      onToolActivity?.('start', tc.function.name, tc.function.arguments);
+      const execResult = await executeAgentTool(
+        context,
+        tc.function.name,
+        tc.function.arguments,
+        attachedFiles,
+      );
+      toolLogs.push(execResult.log);
+      onToolActivity?.('done', tc.function.name, `${execResult.log.argsSummary} → ${execResult.log.resultSummary}`);
+
+      messages.push({
+        role: 'tool',
+        tool_call_id: tc.id,
+        name: tc.function.name,
+        content: execResult.content,
+      });
+    }
+  }
+
+  // 최대 라운드 도달 시 도구 없이 최종 요약 요청
+  const finalRes = await callSingleChatTurn({
+    context,
+    apiUrl,
+    apiKey,
+    model,
+    messages,
+    tools: undefined,
+    signal,
+    onDelta,
+    onRetryStep,
+    onRetryWaitDone,
+  });
+  if (finalRes.reasoning) reasoningParts.push(finalRes.reasoning);
+  return {
+    content: finalRes.content,
+    reasoning: reasoningParts.join('\n\n').trim(),
+    toolLogs: toolLogs.length > 0 ? toolLogs : undefined,
+  };
 }

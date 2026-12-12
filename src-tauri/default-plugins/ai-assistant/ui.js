@@ -1,14 +1,31 @@
-import { AI_TEMPLATES, buildPromptContext } from "./context-builder.js";
+import { AI_TEMPLATES, buildAttachmentsContext } from "./context-builder.js";
 import { callAiChatApi, getProviderDisplayName } from "./api.js";
 import { createSettingsPane } from "./settings-view.js";
 import { createStatusCard } from "./status-card.js";
-import { executeDiffReview, executeSmartApply, renderAssistantContent, renderErrorActions } from "./message-renderer.js";
+import { executeDiffReview, executeSmartApply, extractCodeBlocks, renderAssistantContent, renderErrorActions } from "./message-renderer.js";
 //#region default-plugins/ai-assistant/ui.ts
 var STORAGE_CHAT_HISTORY = "chat_history";
+var STORAGE_ATTACHED_FILES = "attached_files";
 var MAX_STORED_TURNS = 20;
-var MAX_STORED_PAYLOAD_CHARS = 12e3;
-var MAX_HISTORY_CHARS_PER_MSG = 4e3;
+var MAX_STORED_PAYLOAD_CHARS = 16e3;
+var MAX_HISTORY_CHARS_PER_MSG = 12e3;
 var IDLE_TIMEOUT_MS = 9e4;
+var activeExternalHandler = null;
+function dispatchAiEditorAction(promptText, attachCurrentFile = true) {
+	if (!activeExternalHandler) return false;
+	activeExternalHandler.prefillFromEditor(promptText, attachCurrentFile);
+	return true;
+}
+function estimateTokens(turns) {
+	let chars = 0;
+	for (const t of turns.slice(-6)) chars += (t.sentPayload || t.prompt || "").length + (t.reply || "").length;
+	return Math.round(chars / 3);
+}
+function formatTokenCount(tokens) {
+	if (tokens <= 0) return "0 tok";
+	if (tokens >= 1e3) return `~${(tokens / 1e3).toFixed(1)}k tok`;
+	return `~${tokens} tok`;
+}
 function ensureAiExtraStyles() {
 	if (typeof document === "undefined") return;
 	const styleId = "migoto-ai-assistant-v13-styles";
@@ -188,6 +205,281 @@ function ensureAiExtraStyles() {
       color: var(--fg);
       outline: none;
     }
+    .ai-attach-bar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px;
+      position: relative;
+      min-height: 22px;
+    }
+    .ai-attach-add-wrap {
+      position: relative;
+      flex-shrink: 0;
+    }
+    .ai-attach-add-btn {
+      height: 22px;
+      padding: 0 7px;
+      font-size: 11px;
+      color: var(--fg-dim);
+      background: var(--bg);
+      border: 1px dashed var(--border);
+      border-radius: 4px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      transition: all 0.12s;
+    }
+    .ai-attach-add-btn:hover {
+      color: var(--fg);
+      border-color: var(--accent);
+      background: rgba(139, 124, 246, 0.1);
+    }
+    .ai-attach-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      max-width: 170px;
+      height: 22px;
+      padding: 0 6px;
+      font-size: 10.5px;
+      color: var(--fg);
+      background: rgba(139, 124, 246, 0.14);
+      border: 1px solid rgba(139, 124, 246, 0.35);
+      border-radius: 4px;
+      box-sizing: border-box;
+    }
+    .ai-attach-chip.is-sent {
+      background: rgba(46, 160, 67, 0.14);
+      border-color: rgba(46, 160, 67, 0.38);
+    }
+    .ai-attach-chip-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .ai-attach-chip-tag {
+      font-size: 9px;
+      color: #86efac;
+      flex-shrink: 0;
+    }
+    .ai-attach-chip-remove {
+      background: transparent;
+      border: none;
+      color: var(--fg-dim);
+      cursor: pointer;
+      font-size: 11px;
+      line-height: 1;
+      padding: 0 2px;
+      flex-shrink: 0;
+    }
+    .ai-attach-chip-remove:hover {
+      color: #f87171;
+    }
+    .ai-attach-menu {
+      position: absolute;
+      bottom: calc(100% + 4px);
+      left: 0;
+      z-index: 60;
+      min-width: 210px;
+      max-width: 280px;
+      max-height: 240px;
+      overflow-y: auto;
+      background: var(--bg-elev, #181926);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      padding: 4px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .ai-attach-menu[hidden] {
+      display: none;
+    }
+    .ai-attach-menu-heading {
+      padding: 3px 6px;
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--fg-dim);
+      user-select: none;
+    }
+    .ai-attach-menu-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 7px;
+      font-size: 11px;
+      color: var(--fg);
+      background: transparent;
+      border: none;
+      border-radius: 4px;
+      cursor: pointer;
+      text-align: left;
+      width: 100%;
+    }
+    .ai-attach-menu-item:hover {
+      background: rgba(139, 124, 246, 0.16);
+    }
+    .ai-attach-menu-item-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+      min-width: 0;
+    }
+    .ai-attach-menu-check {
+      color: #86efac;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+    .ai-code-bar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .ai-code-target-badge {
+      margin-right: auto;
+      font-size: 10px;
+      color: var(--fg-dim);
+      max-width: 150px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      padding: 1px 4px;
+      border-radius: 3px;
+      background: rgba(255, 255, 255, 0.04);
+    }
+    .ai-code-target-badge.is-warn {
+      color: #fcd34d;
+      background: rgba(245, 158, 11, 0.14);
+    }
+    .ai-edit-card {
+      border-color: rgba(139, 124, 246, 0.35);
+    }
+    .ai-edit-card-header {
+      padding: 6px 8px;
+      background: rgba(139, 124, 246, 0.08);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .ai-edit-card-title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .ai-edit-card-file {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--fg);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .ai-edit-mode-badge {
+      font-size: 9.5px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      flex-shrink: 0;
+      font-weight: 600;
+    }
+    .ai-edit-mode-badge.is-merge {
+      background: rgba(139, 124, 246, 0.2);
+      color: #c7d2fe;
+    }
+    .ai-edit-mode-badge.is-replace {
+      background: rgba(56, 189, 248, 0.18);
+      color: #7dd3fc;
+    }
+    .ai-edit-mode-badge.is-patch {
+      background: rgba(46, 160, 67, 0.2);
+      color: #86efac;
+    }
+    .ai-edit-mode-badge.is-create {
+      background: rgba(236, 72, 153, 0.2);
+      color: #f9a8d4;
+    }
+    .ai-create-btn {
+      background: rgba(236, 72, 153, 0.22) !important;
+      color: #fbcfe8 !important;
+      border: 1px solid rgba(236, 72, 153, 0.45) !important;
+      font-weight: 600;
+    }
+    .ai-create-btn:hover {
+      background: rgba(236, 72, 153, 0.4) !important;
+      color: #ffffff !important;
+    }
+    .ai-edit-card-summary {
+      font-size: 10.5px;
+      color: var(--fg-dim);
+      line-height: 1.35;
+    }
+    .ai-tools-box {
+      margin-bottom: 6px;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: rgba(56, 189, 248, 0.05);
+      overflow: hidden;
+    }
+    .ai-tools-summary {
+      padding: 4px 8px;
+      font-size: 10.5px;
+      color: var(--fg-dim);
+      cursor: pointer;
+      user-select: none;
+    }
+    .ai-tools-list {
+      padding: 4px 8px 6px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .ai-tools-item {
+      font-family: 'Cascadia Code', Consolas, monospace;
+      font-size: 10px;
+      color: var(--fg-dim);
+      overflow-wrap: anywhere;
+    }
+    .ai-tools-item.is-err {
+      color: #fca5a5;
+    }
+    .ai-token-badge {
+      font-size: 10px;
+      color: var(--fg-dim);
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.04);
+      white-space: nowrap;
+      align-self: center;
+      margin-left: auto;
+    }
+    .ai-meta-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .ai-regen-btn {
+      background: transparent;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      color: var(--fg-dim);
+      font-size: 10px;
+      padding: 1px 6px;
+      cursor: pointer;
+      transition: all 0.12s;
+    }
+    .ai-regen-btn:hover {
+      color: var(--fg);
+      border-color: var(--accent);
+      background: rgba(139, 124, 246, 0.14);
+    }
   `;
 }
 function buildAiAssistantView(context, container) {
@@ -210,12 +502,19 @@ function buildAiAssistantView(context, container) {
 	const btnTabSettings = document.createElement("button");
 	btnTabSettings.className = "ai-subtab-btn";
 	btnTabSettings.textContent = "설정";
+	const tokenBadge = document.createElement("span");
+	tokenBadge.className = "ai-token-badge";
+	tokenBadge.title = "현재 멀티턴 대화 히스토리의 대략적 컨텍스트 토큰 수";
+	tokenBadge.textContent = formatTokenCount(estimateTokens(storedTurns));
 	const btnNewChat = document.createElement("button");
 	btnNewChat.type = "button";
 	btnNewChat.className = "ai-subtab-action-btn";
 	btnNewChat.textContent = "새 대화";
 	btnNewChat.title = "현재 대화 히스토리를 비우고 새 세션을 시작합니다";
-	subtabBar.append(btnTabAgent, btnTabSettings, btnNewChat);
+	const updateTokenBadge = () => {
+		tokenBadge.textContent = formatTokenCount(estimateTokens(storedTurns));
+	};
+	subtabBar.append(btnTabAgent, btnTabSettings, tokenBadge, btnNewChat);
 	const agentPane = document.createElement("div");
 	agentPane.className = "ai-pane ai-agent-view";
 	const settings = createSettingsPane(context, { onConfigChange: () => syncQuickModelSelect() });
@@ -331,14 +630,39 @@ function buildAiAssistantView(context, container) {
 			assistantBubble.className = "ai-assistant-bubble";
 			const metaHeader = document.createElement("div");
 			metaHeader.className = "ai-completion-meta";
-			metaHeader.innerHTML = `<span>답변 완료 (${turn.elapsedSec}s)</span><span>${turn.providerName} / ${turn.model}</span>`;
+			const metaLeft = document.createElement("span");
+			metaLeft.textContent = `답변 완료 (${turn.elapsedSec}s)`;
+			const metaRight = document.createElement("div");
+			metaRight.className = "ai-meta-right";
+			const metaModel = document.createElement("span");
+			metaModel.textContent = `${turn.providerName} / ${turn.model}`;
+			const regenBtn = document.createElement("button");
+			regenBtn.type = "button";
+			regenBtn.className = "ai-regen-btn";
+			regenBtn.textContent = "↻ 재생성";
+			regenBtn.title = "현재 선택된 모델로 이 질문을 다시 생성합니다";
+			regenBtn.onclick = () => {
+				const idx = storedTurns.findIndex((t) => t.id === turn.id);
+				if (idx !== -1) {
+					storedTurns = storedTurns.slice(0, idx);
+					saveTurns();
+					updateTokenBadge();
+					renderStoredTurns();
+				}
+				sendMessage(turn.prompt);
+			};
+			metaRight.append(metaModel, regenBtn);
+			metaHeader.append(metaLeft, metaRight);
 			assistantBubble.append(metaHeader);
 			const replyBody = document.createElement("div");
 			replyBody.className = "ai-reply-body";
+			const turnAttachments = turn.attachedFiles || [];
 			renderAssistantContent(context, replyBody, turn.reply, {
 				reasoning: turn.reasoning,
-				onSmartApply: (code, isAuto) => executeSmartApply(context, code, isAuto),
-				onDiffReview: (code) => executeDiffReview(context, code)
+				toolLogs: turn.toolLogs,
+				attachedFiles: turnAttachments,
+				onSmartApply: (code, isAuto, meta) => executeSmartApply(context, code, isAuto, meta, turnAttachments),
+				onDiffReview: (code, meta) => executeDiffReview(context, code, meta, turnAttachments)
 			});
 			assistantBubble.append(replyBody);
 			turnGroup.append(userBubble, assistantBubble);
@@ -346,16 +670,178 @@ function buildAiAssistantView(context, container) {
 		}
 		chatHistory.scrollTop = chatHistory.scrollHeight;
 	}
+	let attachedFiles = (() => {
+		const saved = context.storage.get(STORAGE_ATTACHED_FILES, []);
+		return Array.isArray(saved) ? saved.filter((f) => f && typeof f.key === "string" && typeof f.name === "string") : [];
+	})();
+	const saveAttachments = () => {
+		context.storage.set(STORAGE_ATTACHED_FILES, attachedFiles);
+	};
+	const sentFileSnapshots = /* @__PURE__ */ new Map();
 	const clearConversation = () => {
 		abortActiveRequest("CLEAR");
 		storedTurns = [];
+		sentFileSnapshots.clear();
 		saveTurns();
+		updateTokenBadge();
+		renderAttachChips();
 		chatHistory.replaceChildren(emptyState);
 		context.ui.showToast("대화 내역이 초기화되었습니다.", "info");
 	};
 	btnNewChat.onclick = clearConversation;
 	const inputDock = document.createElement("div");
 	inputDock.className = "ai-input-dock";
+	const attachBar = document.createElement("div");
+	attachBar.className = "ai-attach-bar";
+	const attachAddWrap = document.createElement("div");
+	attachAddWrap.className = "ai-attach-add-wrap";
+	const attachAddBtn = document.createElement("button");
+	attachAddBtn.type = "button";
+	attachAddBtn.className = "ai-attach-add-btn";
+	attachAddBtn.textContent = "+ 파일 첨부";
+	attachAddBtn.title = "AI 요청에 첨부할 파일을 선택합니다 (같은 대화에서 변경 없는 파일은 중복 전송 생략)";
+	const attachMenu = document.createElement("div");
+	attachMenu.className = "ai-attach-menu";
+	attachMenu.hidden = true;
+	const chipsContainer = document.createElement("div");
+	chipsContainer.style.cssText = "display:contents;";
+	const makeFileKey = (path, name) => path ? path.replace(/\\/g, "/").toLowerCase() : `mem:${name.toLowerCase()}`;
+	const toggleAttachment = (item) => {
+		const idx = attachedFiles.findIndex((f) => f.key === item.key);
+		if (idx !== -1) attachedFiles.splice(idx, 1);
+		else attachedFiles.push(item);
+		saveAttachments();
+		renderAttachChips();
+	};
+	function renderAttachChips() {
+		chipsContainer.replaceChildren();
+		for (const item of attachedFiles) {
+			const isAlreadySent = sentFileSnapshots.has(item.key);
+			const chip = document.createElement("span");
+			chip.className = `ai-attach-chip${isAlreadySent ? " is-sent" : ""}`;
+			chip.title = isAlreadySent ? `${item.path || item.name}\n(이 대화에 이미 전송됨 — 파일이 수정될 때만 다시 전송)` : `${item.path || item.name}\n(다음 요청에 첨부됨)`;
+			const nameSpan = document.createElement("span");
+			nameSpan.className = "ai-attach-chip-name";
+			nameSpan.textContent = item.name;
+			chip.append(nameSpan);
+			if (isAlreadySent) {
+				const tag = document.createElement("span");
+				tag.className = "ai-attach-chip-tag";
+				tag.textContent = "전송됨";
+				chip.append(tag);
+			}
+			const removeBtn = document.createElement("button");
+			removeBtn.type = "button";
+			removeBtn.className = "ai-attach-chip-remove";
+			removeBtn.textContent = "×";
+			removeBtn.title = "첨부 제거";
+			removeBtn.onclick = (e) => {
+				e.stopPropagation();
+				attachedFiles = attachedFiles.filter((f) => f.key !== item.key);
+				saveAttachments();
+				renderAttachChips();
+			};
+			chip.append(removeBtn);
+			chipsContainer.append(chip);
+		}
+	}
+	async function openAttachMenu() {
+		attachMenu.replaceChildren();
+		attachMenu.hidden = false;
+		const candidates = [];
+		const seenKeys = /* @__PURE__ */ new Set();
+		const curFile = context.workspace.getCurrentFile();
+		if (curFile) {
+			const key = makeFileKey(curFile.path, curFile.name);
+			seenKeys.add(key);
+			candidates.push({
+				group: "현재 파일",
+				item: {
+					key,
+					name: curFile.name,
+					path: curFile.path
+				}
+			});
+		}
+		const openTabs = typeof context.workspace.getOpenTabs === "function" ? context.workspace.getOpenTabs() : [];
+		for (const tab of openTabs) {
+			if (tab.kind && tab.kind !== "text" && tab.kind !== "editor") continue;
+			const key = makeFileKey(tab.path, tab.title);
+			if (seenKeys.has(key)) continue;
+			seenKeys.add(key);
+			candidates.push({
+				group: "열린 탭",
+				item: {
+					key,
+					name: tab.title,
+					path: tab.path
+				}
+			});
+		}
+		if (typeof context.workspace.findFiles === "function") try {
+			const wsFiles = await context.workspace.findFiles("**/*.{ini,hlsl,fx,fxh,py,txt,json}", { maxResults: 20 });
+			for (const p of wsFiles) {
+				const norm = p.replace(/\\/g, "/");
+				const name = norm.split("/").pop() || norm;
+				const key = makeFileKey(norm, name);
+				if (seenKeys.has(key)) continue;
+				seenKeys.add(key);
+				candidates.push({
+					group: "워크스페이스 파일",
+					item: {
+						key,
+						name,
+						path: norm
+					}
+				});
+			}
+		} catch {}
+		if (candidates.length === 0) {
+			const empty = document.createElement("div");
+			empty.className = "ai-attach-menu-heading";
+			empty.textContent = "첨부할 수 있는 열린 파일이 없습니다.";
+			attachMenu.append(empty);
+			return;
+		}
+		let lastGroup = "";
+		for (const entry of candidates) {
+			if (entry.group !== lastGroup) {
+				lastGroup = entry.group;
+				const heading = document.createElement("div");
+				heading.className = "ai-attach-menu-heading";
+				heading.textContent = entry.group;
+				attachMenu.append(heading);
+			}
+			const isAttached = attachedFiles.some((f) => f.key === entry.item.key);
+			const btn = document.createElement("button");
+			btn.type = "button";
+			btn.className = "ai-attach-menu-item";
+			btn.title = entry.item.path || entry.item.name;
+			const nameEl = document.createElement("span");
+			nameEl.className = "ai-attach-menu-item-name";
+			nameEl.textContent = entry.item.name;
+			btn.append(nameEl);
+			if (isAttached) {
+				const check = document.createElement("span");
+				check.className = "ai-attach-menu-check";
+				check.textContent = "✓";
+				btn.append(check);
+			}
+			btn.onclick = (e) => {
+				e.stopPropagation();
+				toggleAttachment(entry.item);
+				openAttachMenu();
+			};
+			attachMenu.append(btn);
+		}
+	}
+	attachAddBtn.onclick = (e) => {
+		e.stopPropagation();
+		if (!attachMenu.hidden) attachMenu.hidden = true;
+		else openAttachMenu();
+	};
+	attachAddWrap.append(attachAddBtn, attachMenu);
+	attachBar.append(attachAddWrap, chipsContainer);
 	const dockTop = document.createElement("div");
 	dockTop.className = "ai-input-dock-top";
 	const dockOptions = document.createElement("div");
@@ -364,31 +850,20 @@ function buildAiAssistantView(context, container) {
 	contextSelectWrap.className = "ai-context-select-wrap";
 	const contextSelect = document.createElement("select");
 	contextSelect.className = "ai-context-select";
-	contextSelect.title = "AI에게 전달할 에디터 컨텍스트 범위를 선택합니다.";
-	for (const co of [
-		{
-			value: "smart",
-			label: "스마트"
-		},
-		{
-			value: "selection",
-			label: "선택 코드"
-		},
-		{
-			value: "full",
-			label: "전체 파일"
-		},
-		{
-			value: "none",
-			label: "코드 제외"
-		}
-	]) {
+	contextSelect.title = "첨부된 파일을 AI에게 전달하는 방식을 선택합니다.";
+	for (const co of [{
+		value: "smart",
+		label: "스마트"
+	}, {
+		value: "full",
+		label: "파일 원본"
+	}]) {
 		const opt = document.createElement("option");
 		opt.value = co.value;
 		opt.textContent = co.label;
 		contextSelect.append(opt);
 	}
-	contextSelect.value = context.storage.get("context_mode", "smart");
+	contextSelect.value = context.storage.get("context_mode", "smart") === "full" ? "full" : "smart";
 	contextSelect.onchange = () => context.storage.set("context_mode", contextSelect.value);
 	contextSelectWrap.append(contextSelect);
 	const quickModelSelect = document.createElement("select");
@@ -550,12 +1025,39 @@ function buildAiAssistantView(context, container) {
 	};
 	sendBtn.onclick = () => sendMessage(dockTextarea.value);
 	dockMain.append(dockTextarea, sendBtn);
-	inputDock.append(dockTop, dockMain);
+	inputDock.append(attachBar, dockTop, dockMain);
 	agentPane.append(chatHistory, dockResizer, inputDock);
 	container.append(subtabBar, agentPane, settings.pane);
+	renderAttachChips();
 	renderStoredTurns();
+	updateTokenBadge();
+	activeExternalHandler = { prefillFromEditor: (promptText, attachCurrentFile = true) => {
+		btnTabAgent.classList.add("active");
+		btnTabSettings.classList.remove("active");
+		agentPane.hidden = false;
+		settings.pane.hidden = true;
+		if (attachCurrentFile) {
+			const curFile = context.workspace.getCurrentFile();
+			if (curFile) {
+				const key = makeFileKey(curFile.path, curFile.name);
+				if (!attachedFiles.some((f) => f.key === key)) {
+					attachedFiles.push({
+						key,
+						name: curFile.name,
+						path: curFile.path
+					});
+					saveAttachments();
+					renderAttachChips();
+				}
+			}
+		}
+		dockTextarea.value = promptText;
+		adjustTextareaHeight();
+		dockTextarea.focus();
+	} };
 	const onDocClick = (e) => {
 		if (!templateMenu.hidden && !templateWrap.contains(e.target)) templateMenu.hidden = true;
+		if (!attachMenu.hidden && !attachAddWrap.contains(e.target)) attachMenu.hidden = true;
 	};
 	document.addEventListener("click", onDocClick);
 	let activeAbortController = null;
@@ -569,7 +1071,8 @@ function buildAiAssistantView(context, container) {
 		const recent = storedTurns.slice(-6);
 		const msgs = [];
 		for (const t of recent) {
-			const uText = t.prompt.length > MAX_HISTORY_CHARS_PER_MSG ? t.prompt.slice(0, MAX_HISTORY_CHARS_PER_MSG) + "\n...(생략)" : t.prompt;
+			const rawUserMsg = t.sentPayload || t.prompt;
+			const uText = rawUserMsg.length > MAX_HISTORY_CHARS_PER_MSG ? rawUserMsg.slice(0, MAX_HISTORY_CHARS_PER_MSG) + "\n...(생략)" : rawUserMsg;
 			const aText = t.reply.length > MAX_HISTORY_CHARS_PER_MSG ? t.reply.slice(0, MAX_HISTORY_CHARS_PER_MSG) + "\n...(생략)" : t.reply;
 			msgs.push({
 				role: "user",
@@ -594,8 +1097,8 @@ function buildAiAssistantView(context, container) {
 			dockTextarea.style.height = "38px";
 			dockTextarea.style.overflowY = "hidden";
 		} else dockTextarea.style.overflowY = "hidden";
-		const contextMode = contextSelect.value || "smart";
-		const ctxResult = buildPromptContext(context, trimmedPrompt, contextMode);
+		const contextMode = contextSelect.value === "full" ? "full" : "smart";
+		const ctxResult = await buildAttachmentsContext(context, trimmedPrompt, contextMode, attachedFiles, sentFileSnapshots);
 		const promptWithContext = ctxResult.promptText;
 		const historyMessages = buildHistoryMessages();
 		const historyInfo = historyMessages.length > 0 ? ` + 이전 대화 ${historyMessages.length / 2}턴` : "";
@@ -658,7 +1161,16 @@ function buildAiAssistantView(context, container) {
 				model,
 				userPromptWithContext: promptWithContext,
 				history: historyMessages,
+				attachedFiles,
+				enableTools: true,
 				signal: abortController.signal,
+				onToolActivity: (phase, toolName, detail) => {
+					resetIdleTimer();
+					if (phase === "start") {
+						status.setStatusTitle(`도구 실행 중 (${toolName})...`);
+						status.updateStep(2, "active", `도구 호출: ${toolName}`, detail.slice(0, 120));
+					} else status.updateStep(2, "active", `도구 완료: ${toolName}`, detail.slice(0, 140));
+				},
 				onDelta: (accContent, accReasoning) => {
 					resetIdleTimer();
 					latestContent = accContent;
@@ -694,22 +1206,52 @@ function buildAiAssistantView(context, container) {
 			const totalSec = status.stopTimer();
 			status.remove();
 			streamingBody.hidden = false;
+			const turnId = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 			const metaHeader = document.createElement("div");
 			metaHeader.className = "ai-completion-meta";
-			metaHeader.innerHTML = `<span>답변 완료 (${totalSec}s)</span><span>${providerName} / ${model}</span>`;
+			const metaLeft = document.createElement("span");
+			metaLeft.textContent = `답변 완료 (${totalSec}s)`;
+			const metaRight = document.createElement("div");
+			metaRight.className = "ai-meta-right";
+			const metaModel = document.createElement("span");
+			metaModel.textContent = `${providerName} / ${model}`;
+			const regenBtn = document.createElement("button");
+			regenBtn.type = "button";
+			regenBtn.className = "ai-regen-btn";
+			regenBtn.textContent = "↻ 재생성";
+			regenBtn.title = "현재 선택된 모델로 이 질문을 다시 생성합니다";
+			regenBtn.onclick = () => {
+				const idx = storedTurns.findIndex((t) => t.id === turnId);
+				if (idx !== -1) {
+					storedTurns = storedTurns.slice(0, idx);
+					saveTurns();
+					updateTokenBadge();
+					renderStoredTurns();
+				}
+				sendMessage(trimmedPrompt);
+			};
+			metaRight.append(metaModel, regenBtn);
+			metaHeader.append(metaLeft, metaRight);
 			assistantBubble.insertBefore(metaHeader, streamingBody);
+			const turnAttachments = attachedFiles.map((f) => ({ ...f }));
 			renderAssistantContent(context, streamingBody, response.content, {
 				reasoning: response.reasoning,
+				toolLogs: response.toolLogs,
 				isStreaming: false,
-				onSmartApply: (code, isAuto) => executeSmartApply(context, code, isAuto),
-				onDiffReview: (code) => executeDiffReview(context, code)
+				attachedFiles: turnAttachments,
+				onSmartApply: (code, isAuto, meta) => executeSmartApply(context, code, isAuto, meta, turnAttachments),
+				onDiffReview: (code, meta) => executeDiffReview(context, code, meta, turnAttachments)
 			});
+			for (const [k, snap] of ctxResult.updatedSnapshots.entries()) sentFileSnapshots.set(k, snap);
+			renderAttachChips();
 			const storedPayload = promptWithContext.length > MAX_STORED_PAYLOAD_CHARS ? promptWithContext.slice(0, MAX_STORED_PAYLOAD_CHARS) + "\n...(저장 용량 제한으로 일부 생략됨)" : promptWithContext;
 			storedTurns.push({
-				id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+				id: turnId,
 				prompt: trimmedPrompt,
 				sentPayload: storedPayload,
 				contextDetail: contextDetailText,
+				attachedFiles: turnAttachments,
+				toolLogs: response.toolLogs,
 				reply: response.content,
 				reasoning: response.reasoning || void 0,
 				providerName,
@@ -718,15 +1260,12 @@ function buildAiAssistantView(context, container) {
 				timestamp: Date.now()
 			});
 			saveTurns();
+			updateTokenBadge();
 			if (isAutoReview) {
-				const codeBlocks = [];
-				const regex = /```(?:[a-zA-Z0-9_-]+)?([\s\S]*?)```/g;
-				let m;
-				while ((m = regex.exec(response.content)) !== null) if (m[1].trim()) codeBlocks.push(m[1].trim());
-				if (codeBlocks.length > 0) {
-					const combinedCode = codeBlocks.join("\n\n");
-					executeDiffReview(context, combinedCode).catch(() => {});
-				}
+				const blocks = extractCodeBlocks(response.content);
+				if (blocks.length > 0) (async () => {
+					for (const block of blocks) await executeDiffReview(context, block.code, block.meta, turnAttachments);
+				})().catch(() => {});
 			}
 		} catch (err) {
 			if (pendingStreamTimer) {
@@ -793,6 +1332,7 @@ function buildAiAssistantView(context, container) {
 		}
 	}
 	return () => {
+		activeExternalHandler = null;
 		if (activeAbortController) activeAbortController.abort("UNMOUNT");
 		window.removeEventListener("mousemove", onResizerMouseMove);
 		window.removeEventListener("mouseup", onResizerMouseUp);
@@ -800,4 +1340,4 @@ function buildAiAssistantView(context, container) {
 	};
 }
 //#endregion
-export { buildAiAssistantView };
+export { buildAiAssistantView, dispatchAiEditorAction };

@@ -1,17 +1,20 @@
 import iconSvg from "./icon.js";
-import { buildAiAssistantView } from "./ui.js";
+import { buildAiAssistantView, dispatchAiEditorAction } from "./ui.js";
 //#region default-plugins/ai-assistant/index.ts
+function ensureAiSidebarOpen() {
+	if (typeof document === "undefined") return;
+	const tabBtn = document.getElementById("act-ai-assistant");
+	if (tabBtn && !tabBtn.classList.contains("active")) tabBtn.click();
+}
+function buildSelectionPrompt(context, instruction) {
+	const selected = (context.editor.getSelectedText?.() || "").trim();
+	const fileName = context.workspace.getCurrentFile()?.name || "현재 파일";
+	if (selected) return `${instruction}\n\n[${fileName} 선택 코드]\n\`\`\`\n${selected}\n\`\`\``;
+	return `${fileName} ${context.editor.getCursor().lineNumber}번 줄 주변 코드를 기준으로 ${instruction}`;
+}
 /**
-* AI 모딩 어시스턴트 플러그인
-* OpenAI 또는 Google Gemini, 로컬 Ollama 호환 API를 연동하여 INI 분석, 섹션 생성 및 질의응답을 수행합니다.
-*
-* 모듈 구성:
-* - index.ts: 플러그인 생명주기 및 사이드바 뷰 등록 진입점
-* - ui.ts: 대화창, 설정 탭, 스마트 적용 및 인터랙션 UI
-* - api.ts: OpenAI / Gemini / Ollama API 요청 및 에러 재시도 로직
-* - context-builder.ts: INI 문서 분석 및 스마트 컨텍스트 프롬프트 빌더
-* - markdown.ts: 마크다운 파서 및 코드 블록 하이라이트 렌더러
-* - icon.ts: 플러그인 전용 SVG 아이콘
+* AI 모딩 에이전트 플러그인
+* - 실시간 SSE 스트리밍, Tool Calling 자율 탐색, 멀티턴 대화, 인라인 Diff 리뷰, 에디터 우클릭 연동
 */
 var plugin = {
 	activate(context) {
@@ -23,6 +26,30 @@ var plugin = {
 				return buildAiAssistantView(context, container);
 			}
 		});
+		if (typeof context.editor.registerContextMenuAction === "function") {
+			context.editor.registerContextMenuAction({
+				id: "ask-explain",
+				label: "AI 에이전트: 선택 코드 설명 요청",
+				contextMenuGroupId: "navigation",
+				contextMenuOrder: 90,
+				onClick: () => {
+					ensureAiSidebarOpen();
+					const prompt = buildSelectionPrompt(context, "이 코드의 동작과 역할을 한국어로 알기 쉽게 설명해 줘.");
+					dispatchAiEditorAction(prompt, true);
+				}
+			});
+			context.editor.registerContextMenuAction({
+				id: "ask-improve",
+				label: "AI 에이전트: 선택 코드 수정/개선 요청",
+				contextMenuGroupId: "navigation",
+				contextMenuOrder: 91,
+				onClick: () => {
+					ensureAiSidebarOpen();
+					const prompt = buildSelectionPrompt(context, "이 코드에 문제가 있거나 개선할 점이 있다면 수정안을 제안해 줘.");
+					dispatchAiEditorAction(prompt, true);
+				}
+			});
+		}
 	},
 	deactivate() {}
 };

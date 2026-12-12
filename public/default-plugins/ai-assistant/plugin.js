@@ -5,11 +5,11 @@ var iconSvg = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" strok
 var AI_TEMPLATES = [
 	{
 		label: "[분석] 문법 및 오류 분석",
-		text: "현재 INI 파일의 문법적 오류나 권장되지 않는 작성 방식을 3DMigoto/XXMI(ZZMI·SRMI·help.ini 포함) 규격 기준으로 검사하고 개선안을 제시해 줘."
+		text: "첨부된 INI 파일의 문법적 오류나 권장되지 않는 작성 방식을 3DMigoto/XXMI(ZZMI·SRMI·help.ini 포함) 규격 기준으로 검사하고 개선안을 제시해 줘."
 	},
 	{
-		label: "[수정] 선택한 코드 개선/설명",
-		text: "에디터에서 선택한 코드의 동작을 설명하고, 버그나 개선할 점이 있다면 수정된 섹션 코드를 제안해 줘."
+		label: "[수정] 첨부 코드 개선/설명",
+		text: "첨부된 코드의 동작을 설명하고, 버그나 개선할 점이 있다면 수정된 코드를 제안해 줘."
 	},
 	{
 		label: "[생성] 토글 키 섹션 생성",
@@ -17,7 +17,7 @@ var AI_TEMPLATES = [
 	},
 	{
 		label: "[주석] 섹션 한글 상세 주석",
-		text: "현재 파일의 각 섹션 위에 어떤 역할을 하는지 한국어로 상세한 주석을 달아줘."
+		text: "첨부된 파일의 각 섹션 위에 어떤 역할을 하는지 한국어로 상세한 주석을 달아줘."
 	},
 	{
 		label: "[생성] 텍스처 오버라이드 기본형",
@@ -33,6 +33,18 @@ var AI_TEMPLATES = [
 		isAction: true
 	}
 ];
+var SMART_FULL_INCLUDE_LINE_LIMIT = 300;
+var SMART_EXCERPT_MAX_LINES = 280;
+var SMART_EXCERPT_MAX_SECTIONS = 12;
+/** Fast deterministic FNV-1a 32-bit hash for detecting unchanged file content across turns */
+function hashText(text) {
+	let h = 2166136261;
+	for (let i = 0; i < text.length; i++) {
+		h ^= text.charCodeAt(i);
+		h = Math.imul(h, 16777619);
+	}
+	return `${(h >>> 0).toString(16)}_${text.length}`;
+}
 function detectCodeFenceLang(fileName) {
 	const ext = (fileName.split(".").pop() || "").toLowerCase();
 	if (ext === "hlsl" || ext === "fx" || ext === "fxh" || ext === "psh" || ext === "vsh") return "hlsl";
@@ -54,101 +66,722 @@ function buildDocumentOutline(context, fullText) {
 	}
 	const constSecForVars = doc.getSection("Constants");
 	const varNames = constSecForVars ? Object.keys(constSecForVars.variables) : [];
-	if (varNames.length > 0) outlineLines.push(`- 선언된 전역 변수: ${varNames.slice(0, 12).join(", ")}${varNames.length > 12 ? " 외..." : ""}`);
+	if (varNames.length > 0) outlineLines.push(`- 선언된 전역 변수: ${varNames.slice(0, 15).join(", ")}${varNames.length > 15 ? " 외..." : ""}`);
 	return outlineLines.join("\n");
 }
-function buildPromptContext(context, userPrompt, mode) {
-	if (mode === "none") return {
-		promptText: userPrompt,
-		detail: "단독 질의 모드 (에디터 코드 제외)"
+/**
+* 질문 문자열과 함께 첨부된 다른 파일명에서 검색용 키워드 토큰을 추출합니다.
+*/
+function extractQueryKeywords(userPrompt, siblingFileNames) {
+	const tokens = /* @__PURE__ */ new Set();
+	const stopWords = /* @__PURE__ */ new Set([
+		"이거",
+		"이것",
+		"파일",
+		"코드",
+		"수정",
+		"변경",
+		"해줘",
+		"해주세요",
+		"알려줘",
+		"설명",
+		"the",
+		"and",
+		"for",
+		"with",
+		"this",
+		"that",
+		"from",
+		"into",
+		"please",
+		"help"
+	]);
+	const rawMatches = userPrompt.toLowerCase().match(/\$?[a-z0-9_.\-\\]{2,}|[가-힣]{2,}/g) || [];
+	for (const t of rawMatches) if (!stopWords.has(t)) tokens.add(t);
+	for (const name of siblingFileNames) {
+		const lower = name.toLowerCase();
+		tokens.add(lower);
+		const stem = lower.replace(/\.[^.]+$/, "");
+		if (stem.length >= 2) tokens.add(stem);
+	}
+	return Array.from(tokens);
+}
+/**
+* 대형 INI 파일에서 질문·첨부 파일·커서 위치와 가장 관련 높은 섹션들을 점수화하고,
+* 참조하는 CommandList/Resource/Constants까지 1-hop 확장하여 유실 없이 발췌합니다.
+*/
+function selectRelevantIniSections(sections, userPrompt, siblingFileNames, cursorSection) {
+	const lowerPrompt = userPrompt.toLowerCase();
+	const keywords = extractQueryKeywords(userPrompt, siblingFileNames);
+	const isShaderIntent = /shader|hlsl|셰이더|반투명|투명|alpha|blend|ttl|transparency|drawindexed|ps|vs|cs/i.test(lowerPrompt) || siblingFileNames.some((n) => /\.(hlsl|fx|fxh)$/i.test(n));
+	const isToggleIntent = /토글|toggle|키|key|변수|cycle|hold|\$|상수|constants/i.test(lowerPrompt);
+	const isTextureIntent = /텍스처|texture|dds|슬롯|slot|ps-t|vb0|ib|리소스|resource|해시|hash/i.test(lowerPrompt);
+	const scores = /* @__PURE__ */ new Map();
+	const reasons = /* @__PURE__ */ new Map();
+	const sectionByLowerName = /* @__PURE__ */ new Map();
+	for (const s of sections) {
+		sectionByLowerName.set(s.name.toLowerCase(), s);
+		let score = 0;
+		const lowerName = s.name.toLowerCase();
+		const lowerBody = (s.fullText || "").toLowerCase();
+		if (cursorSection && s.name === cursorSection.name) {
+			score += 12;
+			reasons.set(s.name, "커서 위치");
+		}
+		let kwHits = 0;
+		for (const kw of keywords) if (lowerName.includes(kw)) {
+			score += 10;
+			kwHits++;
+		} else if (lowerBody.includes(kw)) {
+			score += 7;
+			kwHits++;
+		}
+		if (kwHits > 0 && !reasons.has(s.name)) reasons.set(s.name, "키워드 연관");
+		if (isShaderIntent) {
+			if (lowerName.startsWith("customshader") || lowerName.startsWith("shaderoverride")) {
+				score += 12;
+				if (!reasons.has(s.name)) reasons.set(s.name, "셰이더 섹션");
+			}
+			if (/\b(?:drawindexed|customshader|blend|ttl\\)\b/i.test(lowerBody)) {
+				score += 6;
+				if (!reasons.has(s.name)) reasons.set(s.name, "드로우/셰이더 호출");
+			}
+		}
+		if (isToggleIntent) {
+			if (lowerName === "constants" || lowerName.startsWith("key") || lowerName === "present") {
+				score += 9;
+				if (!reasons.has(s.name)) reasons.set(s.name, "토글/변수 섹션");
+			}
+		}
+		if (isTextureIntent) {
+			if (lowerName.startsWith("textureoverride") || /\bps-t\d+\s*=/i.test(lowerBody)) {
+				score += 6;
+				if (!reasons.has(s.name)) reasons.set(s.name, "텍스처/슬롯 섹션");
+			}
+		}
+		scores.set(s.name, score);
+	}
+	const ranked = [...sections].filter((s) => (scores.get(s.name) || 0) > 0).sort((a, b) => (scores.get(b.name) || 0) - (scores.get(a.name) || 0));
+	const pickedNames = /* @__PURE__ */ new Set();
+	const picked = [];
+	let usedLines = 0;
+	const tryAdd = (sec, reason) => {
+		if (pickedNames.has(sec.name)) return false;
+		const secLines = (sec.fullText || "").split("\n").length;
+		if (picked.length > 0 && (picked.length >= SMART_EXCERPT_MAX_SECTIONS || usedLines + secLines > SMART_EXCERPT_MAX_LINES)) return false;
+		pickedNames.add(sec.name);
+		picked.push(sec);
+		usedLines += secLines;
+		if (reason && !reasons.has(sec.name)) reasons.set(sec.name, reason);
+		return true;
 	};
-	const currentFileName = context.workspace.getCurrentFile()?.name || "document.ini";
-	const lang = detectCodeFenceLang(currentFileName);
-	const fullText = context.editor.getText();
+	for (const s of ranked) tryAdd(s);
+	for (const s of [...picked]) {
+		const body = s.fullText || "";
+		const refMatches = body.matchAll(/\b(?:run|ps-t\d+|vb\d+|ib|this)\s*=\s*([a-zA-Z0-9_.\-\\]+)/gi);
+		for (const m of refMatches) {
+			const refName = (m[1] || "").trim().toLowerCase();
+			const targetSec = sectionByLowerName.get(refName);
+			if (targetSec) tryAdd(targetSec, "참조 대상");
+		}
+		if (/\$[a-zA-Z_][a-zA-Z0-9_]*/.test(body)) {
+			const constSec = sectionByLowerName.get("constants");
+			if (constSec) tryAdd(constSec, "전역 변수 선언");
+		}
+	}
+	if (picked.length === 0) {
+		const priorityOrder = (name) => {
+			const l = name.toLowerCase();
+			if (l === "constants") return 1;
+			if (l.startsWith("key")) return 2;
+			if (l === "present") return 3;
+			if (l.startsWith("customshader") || l.startsWith("shaderoverride")) return 4;
+			if (l.startsWith("commandlist")) return 5;
+			if (l.startsWith("textureoverride")) return 6;
+			return 7;
+		};
+		const coreOrdered = [...sections].sort((a, b) => priorityOrder(a.name) - priorityOrder(b.name));
+		for (const s of coreOrdered) tryAdd(s, "핵심 섹션");
+	}
+	picked.sort((a, b) => a.startLine - b.startLine);
+	return {
+		selected: picked,
+		reasons
+	};
+}
+function formatSingleFileContext(context, fileName, fullText, userPrompt, mode, isActiveEditor, siblingFileNames = []) {
+	const lang = detectCodeFenceLang(fileName);
 	const allLines = fullText.split("\n");
 	const totalLines = allLines.length;
-	const selectedText = (context.editor.getSelectedText?.() || "").trim();
 	if (!fullText.trim()) return {
-		promptText: `${userPrompt}\n\n[현재 열린 파일: ${currentFileName} (파일 내용이 비어 있습니다)]`,
-		detail: `${currentFileName} (비어 있는 파일)`
+		body: `[첨부 파일: ${fileName} (내용 비어 있음)]`,
+		summary: `${fileName}(비어 있음)`
 	};
-	if (mode === "selection") {
-		if (selectedText) {
-			const selLines = selectedText.split("\n").length;
-			const outline = buildDocumentOutline(context, fullText);
-			const parts = [`[현재 열린 파일: ${currentFileName} - 선택 코드 집중 컨텍스트]`];
-			if (outline) parts.push(outline, "");
-			parts.push(`[사용자가 에디터에서 선택한 코드 (${selLines}줄)]`, `\`\`\`${lang}`, selectedText, "```");
-			return {
-				promptText: `${userPrompt}\n\n${parts.join("\n")}`,
-				detail: `${currentFileName} (선택 코드 ${selLines}줄 첨부)`
-			};
-		}
-	}
 	if (mode === "full") return {
-		promptText: `${userPrompt}\n\n[현재 열린 파일: ${currentFileName} (전체 코드 ${totalLines}줄)]\n\`\`\`${lang}\n${fullText}\n\`\`\``,
-		detail: `${currentFileName} (${totalLines}줄 전체 첨부)`
+		body: `[첨부 파일: ${fileName} (원본 전체 ${totalLines}줄)]\n\`\`\`${lang}\n${fullText}\n\`\`\``,
+		summary: `${fileName}(원본 ${totalLines}줄)`
 	};
 	const doc = context.ini.parse(fullText);
-	const cursorLine = context.editor.getCursor()?.lineNumber || 1;
-	const fallbackNote = mode === "selection" ? "선택 영역 없음 → " : "";
-	if (doc.sections.length === 0 || totalLines <= 120) {
-		if (totalLines <= 160) return {
-			promptText: `${userPrompt}\n\n[현재 열린 파일: ${currentFileName} (${totalLines}줄 전체 첨부)]\n\`\`\`${lang}\n${fullText}\n\`\`\`${selectedText ? `\n\n[사용자가 에디터에서 선택한 코드]\n\`\`\`${lang}\n${selectedText}\n\`\`\`` : ""}`,
-			detail: `${fallbackNote}${currentFileName} (${totalLines}줄 전체 첨부${selectedText ? " + 선택 영역" : ""})`
-		};
-		const startIdx = Math.max(0, cursorLine - 61);
-		const endIdx = Math.min(totalLines, cursorLine + 60);
-		const snippet = allLines.slice(startIdx, endIdx).join("\n");
-		const selBlock = selectedText ? `\n\n[사용자가 에디터에서 선택한 코드]\n\`\`\`${lang}\n${selectedText}\n\`\`\`` : "";
+	const cursorLine = isActiveEditor ? context.editor.getCursor()?.lineNumber || 1 : 1;
+	const selectedText = isActiveEditor ? (context.editor.getSelectedText?.() || "").trim() : "";
+	if (totalLines <= SMART_FULL_INCLUDE_LINE_LIMIT) return {
+		body: `[첨부 파일: ${fileName} (${totalLines}줄 전체)]\n\`\`\`${lang}\n${fullText}\n\`\`\`${selectedText ? `\n\n[선택된 코드]\n\`\`\`${lang}\n${selectedText}\n\`\`\`` : ""}`,
+		summary: `${fileName}(${totalLines}줄 전체)`
+	};
+	if (doc.sections.length === 0) {
+		const headLines = allLines.slice(0, 40).join("\n");
+		const startIdx = Math.max(40, cursorLine - 81);
+		const endIdx = Math.min(totalLines, cursorLine + 80);
+		const bodySnippet = allLines.slice(startIdx, endIdx).join("\n");
+		const selBlock = selectedText ? `\n\n[선택된 코드]\n\`\`\`${lang}\n${selectedText}\n\`\`\`` : "";
 		return {
-			promptText: `${userPrompt}\n\n[현재 열린 파일: ${currentFileName} (총 ${totalLines}줄 중 커서 주변 ${startIdx + 1}~${endIdx}줄 발췌)]\n\`\`\`${lang}\n${snippet}\n\`\`\`${selBlock}`,
-			detail: `${fallbackNote}${currentFileName} (커서 주변 ${startIdx + 1}~${endIdx}줄 / 총 ${totalLines}줄 발췌)`
+			body: [
+				`[첨부 파일: ${fileName} (총 ${totalLines}줄 중 상단 1~40줄 + ${startIdx + 1}~${endIdx}줄 발췌)]`,
+				`\`\`\`${lang}`,
+				headLines,
+				startIdx > 40 ? `\n// ... (${startIdx - 40}줄 생략) ...\n` : "",
+				bodySnippet,
+				"```"
+			].filter(Boolean).join("\n") + selBlock,
+			summary: `${fileName}(발췌 ${40 + (endIdx - startIdx)}/${totalLines}줄)`
 		};
 	}
-	const cursorSection = doc.sections.find((s) => cursorLine >= s.startLine && cursorLine <= s.endLine);
-	const lowerPrompt = userPrompt.toLowerCase();
-	const matchedSections = [];
-	for (const s of doc.sections) {
-		if (cursorSection && s.name === cursorSection.name) continue;
-		const lowerName = s.name.toLowerCase();
-		const hasNameMatch = lowerPrompt.includes(lowerName);
-		const hasPartMatch = (lowerPrompt.includes("hair") || lowerPrompt.includes("헤어")) && lowerName.includes("hair") || (lowerPrompt.includes("face") || lowerPrompt.includes("얼굴")) && lowerName.includes("face") || (lowerPrompt.includes("body") || lowerPrompt.includes("바디") || lowerPrompt.includes("몸")) && lowerName.includes("body") || (lowerPrompt.includes("skirt") || lowerPrompt.includes("치마")) && lowerName.includes("skirt") || (lowerPrompt.includes("dress") || lowerPrompt.includes("드레스") || lowerPrompt.includes("옷")) && (lowerName.includes("dress") || lowerName.includes("body")) || (lowerPrompt.includes("toggle") || lowerPrompt.includes("토글") || lowerPrompt.includes("키")) && (lowerName.startsWith("key") || lowerName.startsWith("constants")) || (lowerPrompt.includes("command") || lowerPrompt.includes("커맨드")) && lowerName.startsWith("commandlist");
-		if (hasNameMatch || hasPartMatch) {
-			matchedSections.push(s);
-			if (matchedSections.length >= 3) break;
-		}
-	}
-	if (lowerPrompt.includes("토글") || lowerPrompt.includes("toggle") || lowerPrompt.includes("키") || lowerPrompt.includes("key") || lowerPrompt.includes("변수") || lowerPrompt.includes("$")) {
-		const constSec = doc.getSection("Constants");
-		if (constSec && constSec !== cursorSection && !matchedSections.includes(constSec)) matchedSections.unshift(constSec);
-	}
+	const cursorSection = isActiveEditor ? doc.sections.find((s) => cursorLine >= s.startLine && cursorLine <= s.endLine) : void 0;
+	const { selected, reasons } = selectRelevantIniSections(doc.sections, userPrompt, siblingFileNames, cursorSection);
 	const outlineText = buildDocumentOutline(context, fullText);
 	const excerptBlocks = [];
-	if (selectedText) excerptBlocks.push(`; [사용자가 에디터에서 선택한 코드]\n${selectedText}`);
-	if (cursorSection) excerptBlocks.push(`; [현재 에디터 커서 위치 섹션 (${cursorSection.name})]\n${cursorSection.fullText}`);
-	for (const ms of matchedSections) excerptBlocks.push(`; [질문과 연관된 참고 섹션 (${ms.name})]\n${ms.fullText}`);
-	if (excerptBlocks.length === 0 && doc.sections.length > 0) {
-		const firstSec = doc.sections[0];
-		excerptBlocks.push(`; [파일 첫 번째 섹션 (${firstSec.name})]\n${firstSec.fullText}`);
+	if (selectedText) excerptBlocks.push(`; [선택된 코드]\n${selectedText}`);
+	for (const sec of selected) {
+		const tag = reasons.get(sec.name) || "관련 섹션";
+		excerptBlocks.push(`; [${tag}: ${sec.name}]\n${sec.fullText}`);
 	}
 	const smartContextBody = [
-		`[현재 열린 파일: ${currentFileName} - 스마트 요약 및 발췌 컨텍스트]`,
+		`[첨부 파일: ${fileName} - 스마트 발췌 (${selected.length}/${doc.sections.length}개 섹션, 추가 섹션이 필요하면 read_ini_section 도구를 호출하세요)]`,
 		outlineText,
 		"",
-		"[수정 및 질문과 관련된 주요 섹션 본문 발췌]",
-		excerptBlocks.join("\n\n")
+		"[관련 섹션 본문]",
+		`\`\`\`ini`,
+		excerptBlocks.join("\n\n"),
+		"```"
 	].join("\n");
 	const sentLines = smartContextBody.split("\n").length;
 	const savingsPercent = totalLines > 0 ? Math.max(0, Math.round((totalLines - sentLines) / totalLines * 100)) : 0;
-	const targetNames = [];
-	if (selectedText) targetNames.push(`선택:${selectedText.split("\n").length}줄`);
-	if (cursorSection) targetNames.push(`커서:[${cursorSection.name}]`);
-	matchedSections.forEach((m) => targetNames.push(`연관:[${m.name}]`));
-	const detail = `${fallbackNote}${currentFileName} (스마트 발췌: ${sentLines}줄 전달, 원본 ${totalLines}줄 대비 ${savingsPercent}% 토큰 절감, ${targetNames.join(", ") || "개요 전송"})`;
 	return {
-		promptText: `${userPrompt}\n\n${smartContextBody}`,
-		detail
+		body: smartContextBody,
+		summary: `${fileName}(스마트 ${selected.length}/${doc.sections.length}섹션, ${savingsPercent}% 절감)`
+	};
+}
+var WORKSPACE_MAP_KEY = "__workspace_map__";
+async function buildWorkspaceMapText(context) {
+	const curFolder = typeof context.workspace.getCurrentFolder === "function" ? context.workspace.getCurrentFolder() : null;
+	const curFile = context.workspace.getCurrentFile();
+	const openTabs = typeof context.workspace.getOpenTabs === "function" ? context.workspace.getOpenTabs() : [];
+	const lines = [];
+	const headerParts = [];
+	if (curFolder) headerParts.push(`모드 폴더: ${curFolder}`);
+	if (curFile) headerParts.push(`현재 활성 탭: ${curFile.name}`);
+	if (headerParts.length === 0 && openTabs.length === 0) return {
+		text: "",
+		shortDetail: ""
+	};
+	lines.push(`[워크스페이스 지도: ${headerParts.join(" | ") || "열린 탭"}]`);
+	if (openTabs.length > 0) {
+		const tabNames = openTabs.filter((t) => !t.kind || t.kind === "text" || t.kind === "editor").map((t) => t.title).slice(0, 15);
+		if (tabNames.length > 0) lines.push(`- 열린 탭: ${tabNames.join(", ")}`);
+	}
+	let fileCount = 0;
+	if (curFolder && typeof context.workspace.findFiles === "function") try {
+		const found = await context.workspace.findFiles("**/*.{ini,hlsl,fx,fxh,py,json,txt}", { maxResults: 35 });
+		const normFolder = curFolder.replace(/\\/g, "/").replace(/\/+$/, "");
+		const relList = found.map((f) => {
+			const nf = f.replace(/\\/g, "/");
+			return nf.toLowerCase().startsWith(normFolder.toLowerCase() + "/") ? nf.slice(normFolder.length + 1) : nf;
+		});
+		fileCount = relList.length;
+		if (relList.length > 0) lines.push(`- 폴더 주요 파일 (${relList.length}개): ${relList.join(", ")}`);
+	} catch {}
+	lines.push("- 추가 파일/섹션이 필요하면 list_workspace_files, search_workspace, list_ini_sections, read_ini_section, read_file_lines 도구를 호출하세요.");
+	const shortDetail = fileCount > 0 ? `워크스페이스 ${fileCount}개 파일 지도` : curFile ? `활성: ${curFile.name}` : "";
+	return {
+		text: lines.join("\n"),
+		shortDetail
+	};
+}
+/**
+* 명시적으로 첨부된 파일 목록과 가벼운 워크스페이스 지도를 기반으로 프롬프트 컨텍스트를 생성합니다.
+* 같은 대화 세션 내에서 이미 동일한 내용을 전송한 파일(및 워크스페이스 지도)은 중복 전송을 생략하여 토큰을 절약합니다.
+*/
+async function buildAttachmentsContext(context, userPrompt, mode, attachments, sentSnapshots) {
+	const updatedSnapshots = /* @__PURE__ */ new Map();
+	const blocks = [];
+	const summaries = [];
+	let reusedCount = 0;
+	const wsMap = await buildWorkspaceMapText(context);
+	if (wsMap.text) {
+		const mapHash = hashText(wsMap.text);
+		const prevMap = sentSnapshots.get(WORKSPACE_MAP_KEY);
+		if (!prevMap || prevMap.hash !== mapHash) {
+			blocks.push(wsMap.text);
+			updatedSnapshots.set(WORKSPACE_MAP_KEY, {
+				hash: mapHash,
+				mode: "smart"
+			});
+		}
+	}
+	if (!attachments || attachments.length === 0) {
+		if (blocks.length > 0) return {
+			promptText: `${userPrompt}\n\n${blocks.join("\n\n")}`,
+			detail: `첨부 없음 (${wsMap.shortDetail || "폴더 도구 탐색 가능"})`,
+			updatedSnapshots,
+			reusedCount: 0
+		};
+		return {
+			promptText: userPrompt,
+			detail: "첨부 파일 없음 (대화만 전송)",
+			updatedSnapshots,
+			reusedCount: 0
+		};
+	}
+	const activeFile = context.workspace.getCurrentFile();
+	const activePathNorm = (activeFile?.path || "").replace(/\\/g, "/").toLowerCase();
+	for (const item of attachments) {
+		const itemPathNorm = (item.path || "").replace(/\\/g, "/").toLowerCase();
+		const isActiveEditor = !item.path && !activeFile?.path || !!itemPathNorm && itemPathNorm === activePathNorm || !item.path && item.name === activeFile?.name;
+		let fullText = "";
+		try {
+			if (isActiveEditor) fullText = context.editor.getText();
+			else if (item.path && typeof context.workspace.readTextFile === "function") fullText = await context.workspace.readTextFile(item.path);
+			else fullText = context.editor.getText();
+		} catch {
+			summaries.push(`${item.name}(읽기 실패)`);
+			continue;
+		}
+		const contentHash = hashText(fullText);
+		const prev = sentSnapshots.get(item.key);
+		if (!!prev && prev.hash === contentHash && (prev.mode === "full" || prev.mode === mode)) {
+			reusedCount++;
+			blocks.push(`[참고 파일: ${item.name} — 이전 대화에서 전달한 내용과 동일(변경 없음, 중복 생략)]`);
+			summaries.push(`${item.name}(변경없음·생략)`);
+			continue;
+		}
+		const siblingNames = attachments.filter((a) => a.key !== item.key).map((a) => a.name);
+		const formatted = formatSingleFileContext(context, item.name, fullText, userPrompt, mode, isActiveEditor, siblingNames);
+		blocks.push(formatted.body);
+		summaries.push(formatted.summary);
+		updatedSnapshots.set(item.key, {
+			hash: contentHash,
+			mode
+		});
+	}
+	if (blocks.length === 0) return {
+		promptText: userPrompt,
+		detail: "첨부 파일 읽기 실패",
+		updatedSnapshots,
+		reusedCount
+	};
+	return {
+		promptText: `${userPrompt}\n\n${blocks.join("\n\n")}`,
+		detail: summaries.join(", "),
+		updatedSnapshots,
+		reusedCount
+	};
+}
+//#endregion
+//#region default-plugins/ai-assistant/tools.ts
+var AGENT_TOOLS = [
+	{
+		type: "function",
+		function: {
+			name: "list_workspace_files",
+			description: "현재 열려 있는 모드 워크스페이스 폴더 내 파일 목록(.ini, .hlsl, .dds, .buf 등)을 조회합니다. 사용자가 파일을 따로 첨부하지 않았을 때 폴더 구조를 파악하는 데 사용하세요.",
+			parameters: {
+				type: "object",
+				properties: { pattern: {
+					type: "string",
+					description: "선택적 glob 필터 패턴 (예: \"**/*.ini\", \"**/*.hlsl\", 기본값 \"**/*\")"
+				} },
+				required: []
+			}
+		}
+	},
+	{
+		type: "function",
+		function: {
+			name: "list_ini_sections",
+			description: "지정한 INI 파일(생략 시 현재 열린 파일)에 선언된 모든 섹션 목록, 그룹, hash/key 속성, 라인 번호와 전역 변수 목록을 반환합니다.",
+			parameters: {
+				type: "object",
+				properties: { file: {
+					type: "string",
+					description: "조회할 INI 파일명 또는 경로 (생략하면 현재 활성 파일)"
+				} },
+				required: []
+			}
+		}
+	},
+	{
+		type: "function",
+		function: {
+			name: "read_ini_section",
+			description: "INI 파일에서 특정 섹션 이름(예: CustomShaderRobinSheer, TextureOverrideBody, Constants)의 전체 원문을 읽어옵니다.",
+			parameters: {
+				type: "object",
+				properties: {
+					sectionName: {
+						type: "string",
+						description: "읽을 INI 섹션 이름 (대괄호 [] 제외)"
+					},
+					file: {
+						type: "string",
+						description: "대상 INI 파일명 또는 경로 (생략하면 현재 활성 파일 또는 첨부된 INI 파일)"
+					}
+				},
+				required: ["sectionName"]
+			}
+		}
+	},
+	{
+		type: "function",
+		function: {
+			name: "read_file_lines",
+			description: "첨부된 파일, 열린 탭, 또는 워크스페이스 내 텍스트 파일(.hlsl, .ini, .py 등)의 지정된 라인 범위 내용을 줄 번호와 함께 읽습니다.",
+			parameters: {
+				type: "object",
+				properties: {
+					file: {
+						type: "string",
+						description: "읽을 파일명 또는 경로 (예: RobinSheerFabric.hlsl, mod.ini)"
+					},
+					startLine: {
+						type: "integer",
+						description: "시작 라인 번호 (1-based, 기본값 1)"
+					},
+					endLine: {
+						type: "integer",
+						description: "끝 라인 번호 (1-based, 최대 200줄씩 읽기 권장)"
+					}
+				},
+				required: ["file"]
+			}
+		}
+	},
+	{
+		type: "function",
+		function: {
+			name: "search_workspace",
+			description: "열린 탭과 워크스페이스 폴더 전체에서 특정 문자열(해시, 변수명, 섹션명, 셰이더 파일명 등)을 검색합니다.",
+			parameters: {
+				type: "object",
+				properties: { query: {
+					type: "string",
+					description: "검색할 문자열 또는 심볼명"
+				} },
+				required: ["query"]
+			}
+		}
+	}
+];
+async function resolveAndReadFile(context, requestedFile, attachedFiles, preferIni = false) {
+	const activeFile = context.workspace.getCurrentFile();
+	const activeName = activeFile?.name || "document.ini";
+	const activePath = activeFile?.path || null;
+	const norm = (p) => p.replace(/\\/g, "/").toLowerCase();
+	const base = (p) => (p.replace(/\\/g, "/").split("/").pop() || p).toLowerCase();
+	if (!requestedFile || !requestedFile.trim()) {
+		if (preferIni && !/\.(ini|cfg)$/i.test(activeName)) {
+			const attachedIni = attachedFiles.find((f) => /\.(ini|cfg)$/i.test(f.name));
+			if (attachedIni && attachedIni.path && typeof context.workspace.readTextFile === "function") try {
+				const text = await context.workspace.readTextFile(attachedIni.path);
+				return {
+					name: attachedIni.name,
+					text
+				};
+			} catch {}
+		}
+		return {
+			name: activeName,
+			text: context.editor.getText()
+		};
+	}
+	const target = requestedFile.trim();
+	const targetNorm = norm(target);
+	const targetBase = base(target);
+	if (activePath && (norm(activePath) === targetNorm || norm(activePath).endsWith(`/${targetNorm}`)) || base(activeName) === targetBase) return {
+		name: activeName,
+		text: context.editor.getText()
+	};
+	const matchedAttached = attachedFiles.find((f) => f.path && (norm(f.path) === targetNorm || norm(f.path).endsWith(`/${targetNorm}`)) || base(f.name) === targetBase);
+	if (matchedAttached?.path && typeof context.workspace.readTextFile === "function") try {
+		const text = await context.workspace.readTextFile(matchedAttached.path);
+		return {
+			name: matchedAttached.name,
+			text
+		};
+	} catch {}
+	const matchedTab = (typeof context.workspace.getOpenTabs === "function" ? context.workspace.getOpenTabs() : []).find((t) => t.path && (norm(t.path) === targetNorm || norm(t.path).endsWith(`/${targetNorm}`)) || base(t.title) === targetBase);
+	if (matchedTab?.path && typeof context.workspace.readTextFile === "function") try {
+		const text = await context.workspace.readTextFile(matchedTab.path);
+		return {
+			name: matchedTab.title,
+			text
+		};
+	} catch {}
+	if (typeof context.workspace.readTextFile === "function") {
+		try {
+			const text = await context.workspace.readTextFile(target);
+			return {
+				name: target.split(/[\\/]/).pop() || target,
+				text
+			};
+		} catch {}
+		if (typeof context.workspace.findFiles === "function") try {
+			const found = await context.workspace.findFiles(`**/${targetBase}`, { maxResults: 3 });
+			if (found.length > 0) {
+				const text = await context.workspace.readTextFile(found[0]);
+				return {
+					name: found[0].split(/[\\/]/).pop() || targetBase,
+					text
+				};
+			}
+		} catch {}
+	}
+	return null;
+}
+async function executeAgentTool(context, toolName, rawArgs, attachedFiles) {
+	let args = {};
+	try {
+		args = rawArgs && rawArgs.trim() ? JSON.parse(rawArgs) : {};
+	} catch {
+		return {
+			content: `도구 인자 JSON 파싱 실패: ${rawArgs}`,
+			log: {
+				toolName,
+				argsSummary: rawArgs.slice(0, 60),
+				resultSummary: "인자 파싱 오류",
+				ok: false
+			}
+		};
+	}
+	if (toolName === "list_workspace_files") {
+		const pattern = typeof args.pattern === "string" && args.pattern.trim() ? args.pattern.trim() : "**/*";
+		const curFolder = typeof context.workspace.getCurrentFolder === "function" ? context.workspace.getCurrentFolder() : null;
+		if (!curFolder || typeof context.workspace.findFiles !== "function") {
+			const openTabs = typeof context.workspace.getOpenTabs === "function" ? context.workspace.getOpenTabs() : [];
+			if (openTabs.length === 0) return {
+				content: "현재 열려 있는 모드 폴더나 탭이 없습니다.",
+				log: {
+					toolName,
+					argsSummary: pattern,
+					resultSummary: "열린 폴더 없음",
+					ok: false
+				}
+			};
+			const tabList = openTabs.map((t) => `- ${t.title}${t.path ? ` (${t.path})` : ""}`).join("\n");
+			return {
+				content: `[열린 폴더 없음 — 현재 열린 탭 ${openTabs.length}개]\n${tabList}`,
+				log: {
+					toolName,
+					argsSummary: pattern,
+					resultSummary: `열린 탭 ${openTabs.length}개 반환`,
+					ok: true
+				}
+			};
+		}
+		try {
+			const files = await context.workspace.findFiles(pattern, { maxResults: 80 });
+			const normFolder = curFolder.replace(/\\/g, "/").replace(/\/+$/, "");
+			const relList = files.map((f) => {
+				const nf = f.replace(/\\/g, "/");
+				return nf.toLowerCase().startsWith(normFolder.toLowerCase() + "/") ? nf.slice(normFolder.length + 1) : nf;
+			});
+			return {
+				content: `[워크스페이스 폴더: ${curFolder} — 패턴 "${pattern}" 일치 ${relList.length}개]\n${relList.join("\n") || "(파일 없음)"}`,
+				log: {
+					toolName,
+					argsSummary: pattern,
+					resultSummary: `${relList.length}개 파일 조회`,
+					ok: true
+				}
+			};
+		} catch (err) {
+			return {
+				content: `워크스페이스 파일 조회 실패: ${err?.message || err}`,
+				log: {
+					toolName,
+					argsSummary: pattern,
+					resultSummary: "조회 오류",
+					ok: false
+				}
+			};
+		}
+	}
+	if (toolName === "list_ini_sections") {
+		const fileArg = typeof args.file === "string" ? args.file : void 0;
+		const loaded = await resolveAndReadFile(context, fileArg, attachedFiles, true);
+		if (!loaded) return {
+			content: `파일을 찾을 수 없습니다: ${fileArg || "(현재 파일)"}`,
+			log: {
+				toolName,
+				argsSummary: fileArg || "현재 파일",
+				resultSummary: "파일 없음",
+				ok: false
+			}
+		};
+		const doc = context.ini.parse(loaded.text);
+		const lines = doc.sections.map((s) => {
+			const grp = context.ini.classifySection(s.name);
+			const prop = s.properties["hash"] ? `hash=${s.properties["hash"]}` : s.properties["key"] ? `key=${s.properties["key"]}` : s.properties["ps"] ? `ps=${s.properties["ps"]}` : "";
+			return `[${s.name}] (${grp}${prop ? `, ${prop}` : ""}, L${s.startLine}-${s.endLine})`;
+		});
+		return {
+			content: `[${loaded.name} 섹션 목록 — 총 ${doc.sections.length}개]\n${lines.join("\n")}`,
+			log: {
+				toolName,
+				argsSummary: loaded.name,
+				resultSummary: `${doc.sections.length}개 섹션 목차 조회`,
+				ok: true
+			}
+		};
+	}
+	if (toolName === "read_ini_section") {
+		const sectionName = String(args.sectionName || "").trim().replace(/^\[|\]$/g, "");
+		const fileArg = typeof args.file === "string" ? args.file : void 0;
+		if (!sectionName) return {
+			content: "sectionName 인자가 필요합니다.",
+			log: {
+				toolName,
+				argsSummary: "(비어 있음)",
+				resultSummary: "인자 누락",
+				ok: false
+			}
+		};
+		const loaded = await resolveAndReadFile(context, fileArg, attachedFiles, true);
+		if (!loaded) return {
+			content: `파일을 찾을 수 없습니다: ${fileArg || "(현재 파일)"}`,
+			log: {
+				toolName,
+				argsSummary: `${fileArg || ""} [${sectionName}]`,
+				resultSummary: "파일 없음",
+				ok: false
+			}
+		};
+		const doc = context.ini.parse(loaded.text);
+		const lowerTarget = sectionName.toLowerCase();
+		let found = doc.sections.find((s) => s.name.toLowerCase() === lowerTarget);
+		if (!found) found = doc.sections.find((s) => s.name.toLowerCase().includes(lowerTarget));
+		if (!found) {
+			const similar = doc.sections.map((s) => s.name).filter((n) => n.toLowerCase().includes(lowerTarget.slice(0, 4))).slice(0, 8);
+			return {
+				content: `"${loaded.name}"에서 섹션 [${sectionName}]을 찾을 수 없습니다.${similar.length > 0 ? ` 유사 섹션: ${similar.join(", ")}` : ""}`,
+				log: {
+					toolName,
+					argsSummary: `${loaded.name} [${sectionName}]`,
+					resultSummary: "섹션 없음",
+					ok: false
+				}
+			};
+		}
+		const lineCount = found.fullText.split("\n").length;
+		return {
+			content: `[${loaded.name} — [${found.name}] (L${found.startLine}-${found.endLine})]\n${found.fullText}`,
+			log: {
+				toolName,
+				argsSummary: `${loaded.name} [${found.name}]`,
+				resultSummary: `${lineCount}줄 읽음 (L${found.startLine}-${found.endLine})`,
+				ok: true
+			}
+		};
+	}
+	if (toolName === "read_file_lines") {
+		const fileArg = String(args.file || "").trim();
+		const loaded = await resolveAndReadFile(context, fileArg, attachedFiles, false);
+		if (!loaded) return {
+			content: `파일을 찾을 수 없습니다: ${fileArg}`,
+			log: {
+				toolName,
+				argsSummary: fileArg,
+				resultSummary: "파일 없음",
+				ok: false
+			}
+		};
+		const allLines = loaded.text.split(/\r?\n/);
+		const total = allLines.length;
+		const start = Math.max(1, Number(args.startLine) || 1);
+		const maxEnd = Math.min(total, start + 199);
+		const end = args.endLine ? Math.min(maxEnd, Math.max(start, Number(args.endLine))) : Math.min(total, start + 149);
+		const numbered = allLines.slice(start - 1, end).map((line, idx) => `${start + idx}: ${line}`).join("\n");
+		return {
+			content: `[${loaded.name} L${start}-${end} / 총 ${total}줄]\n${numbered}`,
+			log: {
+				toolName,
+				argsSummary: `${loaded.name} L${start}-${end}`,
+				resultSummary: `${end - start + 1}줄 읽음 (총 ${total}줄)`,
+				ok: true
+			}
+		};
+	}
+	if (toolName === "search_workspace") {
+		const query = String(args.query || "").trim();
+		if (!query) return {
+			content: "query 인자가 필요합니다.",
+			log: {
+				toolName,
+				argsSummary: "(비어 있음)",
+				resultSummary: "인자 누락",
+				ok: false
+			}
+		};
+		if (typeof context.workspace.search !== "function") return {
+			content: "현재 환경에서는 워크스페이스 검색 API를 사용할 수 없습니다.",
+			log: {
+				toolName,
+				argsSummary: query,
+				resultSummary: "검색 미지원",
+				ok: false
+			}
+		};
+		try {
+			const results = await context.workspace.search(query, { caseSensitive: false });
+			const top = results.slice(0, 25);
+			if (top.length === 0) return {
+				content: `"${query}"에 대한 검색 결과가 없습니다.`,
+				log: {
+					toolName,
+					argsSummary: query,
+					resultSummary: "0건 일치",
+					ok: true
+				}
+			};
+			const formatted = top.map((r) => `${r.fileName}:${r.line}: ${r.lineContent.trim()}`).join("\n");
+			return {
+				content: `[워크스페이스 검색 "${query}" — 총 ${results.length}건 중 상위 ${top.length}건]\n${formatted}`,
+				log: {
+					toolName,
+					argsSummary: query,
+					resultSummary: `${results.length}건 발견`,
+					ok: true
+				}
+			};
+		} catch (err) {
+			return {
+				content: `검색 실패: ${err?.message || err}`,
+				log: {
+					toolName,
+					argsSummary: query,
+					resultSummary: "검색 오류",
+					ok: false
+				}
+			};
+		}
+	}
+	return {
+		content: `알 수 없는 도구입니다: ${toolName}`,
+		log: {
+			toolName,
+			argsSummary: rawArgs.slice(0, 40),
+			resultSummary: "알 수 없는 도구",
+			ok: false
+		}
 	};
 }
 //#endregion
@@ -338,11 +971,39 @@ var SYSTEM_PROMPT = `당신은 3DMigoto 및 XXMI(ZZMI, SRMI, GIMI, WWMI 등) .in
    - ZZMI: CommandList\\ZZMI\\SetTextures, Resource\\ZZMI\\..., CommandListSkinTexture, TTL 투명도 라이브러리($\\TTL\\alpha, $\\TTL\\_1, CommandList\\TTL\\Draw, Resource\\TTL\\TransparencyTex)는 정상 구문입니다.
    - SRMI: $\\SRMI\\vertex_count, Resource\\SRMI\\PositionBuffer, Resource\\SRMI\\BlendBuffer 등은 정상 구문입니다.
 
-[중요 작성 규칙]
-1. 파일 전체 코드를 처음부터 끝까지 반복 출력하지 마십시오.
-2. 새로 생성하거나 수정할 특정 섹션([Constants], [KeyToggle], [TextureOverride...], [CommandList...], [Resource...] 등) 단위만 마크다운 \`\`\`ini 코드 \`\`\` 블록으로 작성하십시오.
-3. 에디터가 해당 섹션만 찾아 Diff 리뷰 또는 제자리(in-place) 스마트 병합하므로, 변경이 필요한 섹션은 생략 없이 온전하게 작성해야 합니다.
-4. 설명은 핵심 위주로 명확하고 간결하게 한국어로 작성하십시오.`;
+[도구 사용 원칙 (Agent Tool Calling)]
+- 사용자가 파일을 따로 첨부하지 않았더라도 열려 있는 모드 폴더(워크스페이스)에서 정보를 찾아 작업할 수 있습니다. list_workspace_files, search_workspace, list_ini_sections, read_ini_section, read_file_lines 도구를 적극 호출해 실제 파일과 섹션 원문을 확인한 뒤 답변하십시오.
+- 이미 프롬프트에 원문이 포함된 경우에는 불필요하게 같은 내용을 다시 읽지 말고 바로 답변하십시오.
+
+[응답 형식 및 작업 프로토콜 (필수 준수)]
+당신의 응답은 (1) 사용자에게 설명하는 한국어 코멘트와 (2) 에디터가 실행할 구조화된 편집 블록으로 구성됩니다.
+1. 사용자 코멘트:
+   - 변경 이유, 동작 원리, 주의사항 등을 태그 바깥에 간결하고 친절한 한국어 마크다운으로 작성하십시오.
+2. 파일 수정/생성 코드 (반드시 <migoto-edit> 태그 사용):
+   - 에디터에 반영할 실제 파일 수정 코드는 일반 마크다운 코드 블록 대신 아래 형식의 <migoto-edit> 블록으로 작성하십시오.
+   - 속성 설명:
+     * file: 수정할 정확한 파일명 (첨부된 파일명과 정확히 일치해야 함. 예: "RobinSheerFabric.hlsl", "mod.ini")
+     * mode:
+       - "merge": .ini 파일의 특정 섹션만 스마트 병합/추가할 때 사용 (변경이 필요한 섹션만 온전하게 작성)
+       - "patch": 긴 파일(.hlsl, .py, .ini 등)에서 일부 구간만 정밀 수정할 때 사용 (아래 SEARCH/REPLACE 블록 형식 사용, 여러 블록 연속 작성 가능)
+       - "replace": 짧은 비-INI 파일 전체를 교체할 때 사용
+       - "create": 워크스페이스 폴더에 아직 존재하지 않는 새 파일(.hlsl, .ini 등)을 새로 만들 때 사용 (file에 상대 경로 지정, 예: "Shaders/Sheer.hlsl")
+     * summary: 이 편집이 무엇을 변경하는지 한 줄 한국어 요약
+   - patch 예시:
+     <migoto-edit file="RobinSheerFabric.hlsl" mode="patch" summary="천 재질 알파값 및 그레이징 효과 조정">
+     <<<<<<< SEARCH
+     float alpha=0.64+0.04*grazing*grazing;
+     =======
+     float alpha=0.72+0.06*grazing*grazing;
+     >>>>>>> REPLACE
+     </migoto-edit>
+   - merge 예시:
+     <migoto-edit file="mod.ini" mode="merge" summary="CustomShaderRobinSheer 블렌드 설정 변경">
+     [CustomShaderRobinSheer]
+     ps = RobinSheerFabric.hlsl
+     </migoto-edit>
+3. <migoto-edit> 태그 안에는 마크다운 백틱(\`\`\`)을 넣지 말고 순수 코드(또는 patch의 경우 SEARCH/REPLACE 블록)만 작성하십시오.
+4. 코드 수정이 필요 없는 단순 질의응답이나 개념 설명일 때는 <migoto-edit> 태그 없이 코멘트만 작성하십시오.`;
 function splitThinkingContent(rawText) {
 	const thinkBlocks = [];
 	let cleaned = rawText.replace(/<think>([\s\S]*?)<\/think>/gi, (_m, inner) => {
@@ -423,20 +1084,9 @@ function parseErrorText(errText) {
 	} catch {}
 	return errText;
 }
-async function callAiChatApi(options) {
-	const { context, apiUrl, apiKey, model, userPromptWithContext, history = [], signal, onDelta, onRetryStep, onRetryWaitDone } = options;
+async function callSingleChatTurn(params) {
+	const { context, apiUrl, apiKey, model, messages, tools, signal, onDelta, onRetryStep, onRetryWaitDone } = params;
 	const headers = buildAuthHeaders(apiUrl, apiKey);
-	const messages = [
-		{
-			role: "system",
-			content: SYSTEM_PROMPT
-		},
-		...history,
-		{
-			role: "user",
-			content: userPromptWithContext
-		}
-	];
 	const isReasoningModel = /^(?:o[134](?:-|$)|deepseek-reasoner)/i.test(model);
 	const requestBody = {
 		model,
@@ -444,9 +1094,12 @@ async function callAiChatApi(options) {
 		stream: true
 	};
 	if (!isReasoningModel) requestBody.temperature = .3;
+	if (tools && tools.length > 0) {
+		requestBody.tools = tools;
+		requestBody.tool_choice = "auto";
+	}
 	const maxRetries = 2;
 	let attempt = 0;
-	context.logger?.info(`AI 스트리밍 요청 전송: 모델=${model}, 히스토리=${history.length}개, 엔드포인트=${apiUrl}`);
 	while (attempt <= maxRetries) {
 		attempt++;
 		try {
@@ -473,14 +1126,22 @@ async function callAiChatApi(options) {
 				const msg = (await res.json())?.choices?.[0]?.message;
 				const rawContent = msg?.content || "";
 				const rawReasoning = msg?.reasoning_content || msg?.reasoning || "";
+				const toolCalls = Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0 ? msg.tool_calls.map((tc, i) => ({
+					id: tc.id || `call_${Date.now()}_${i}`,
+					type: "function",
+					function: {
+						name: tc.function?.name || "",
+						arguments: typeof tc.function?.arguments === "string" ? tc.function.arguments : JSON.stringify(tc.function?.arguments || {})
+					}
+				})) : void 0;
 				const split = splitThinkingContent(rawContent);
 				const finalReasoning = [rawReasoning, split.reasoning].filter(Boolean).join("\n\n").trim();
-				const finalContent = split.content || "(응답 없음)";
-				onDelta?.(finalContent, finalReasoning);
-				context.logger?.info(`AI 응답 수신 완료 (JSON, 길이: ${finalContent.length}자)`);
+				const finalContent = split.content || (toolCalls ? "" : "(응답 없음)");
+				if (!toolCalls && finalContent) onDelta?.(finalContent, finalReasoning);
 				return {
 					content: finalContent,
-					reasoning: finalReasoning
+					reasoning: finalReasoning,
+					toolCalls
 				};
 			}
 			const reader = res.body.getReader();
@@ -488,6 +1149,7 @@ async function callAiChatApi(options) {
 			let buffer = "";
 			let rawContentAcc = "";
 			let rawReasoningAcc = "";
+			const toolCallsMap = /* @__PURE__ */ new Map();
 			while (true) {
 				const { done, value } = await reader.read();
 				if (done) break;
@@ -500,7 +1162,7 @@ async function callAiChatApi(options) {
 				buffer += decoder.decode(value, { stream: true });
 				const lines = buffer.split(/\r?\n/);
 				buffer = lines.pop() ?? "";
-				let updated = false;
+				let textUpdated = false;
 				for (const line of lines) {
 					const trimmed = line.trim();
 					if (!trimmed || trimmed.startsWith(":")) continue;
@@ -512,28 +1174,46 @@ async function callAiChatApi(options) {
 						if (!delta) continue;
 						if (typeof delta.content === "string" && delta.content.length > 0) {
 							rawContentAcc += delta.content;
-							updated = true;
+							textUpdated = true;
 						}
 						const rChunk = typeof delta.reasoning_content === "string" ? delta.reasoning_content : typeof delta.reasoning === "string" ? delta.reasoning : "";
 						if (rChunk.length > 0) {
 							rawReasoningAcc += rChunk;
-							updated = true;
+							textUpdated = true;
+						}
+						if (Array.isArray(delta.tool_calls)) for (const tcDelta of delta.tool_calls) {
+							const idx = typeof tcDelta.index === "number" ? tcDelta.index : toolCallsMap.size;
+							let entry = toolCallsMap.get(idx);
+							if (!entry) {
+								entry = {
+									id: tcDelta.id || `call_${Date.now()}_${idx}`,
+									type: "function",
+									function: {
+										name: "",
+										arguments: ""
+									}
+								};
+								toolCallsMap.set(idx, entry);
+							}
+							if (tcDelta.id) entry.id = tcDelta.id;
+							if (tcDelta.function?.name) entry.function.name += tcDelta.function.name;
+							if (tcDelta.function?.arguments) entry.function.arguments += tcDelta.function.arguments;
 						}
 					} catch {}
 				}
-				if (updated && onDelta) {
+				if (textUpdated && onDelta) {
 					const split = splitThinkingContent(rawContentAcc);
 					const combinedReasoning = [rawReasoningAcc, split.reasoning].filter(Boolean).join("\n\n").trim();
 					onDelta(split.content, combinedReasoning);
 				}
 			}
+			const assembledToolCalls = Array.from(toolCallsMap.entries()).sort((a, b) => a[0] - b[0]).map(([, item]) => item).filter((tc) => Boolean(tc.function.name));
 			const split = splitThinkingContent(rawContentAcc);
 			const finalReasoning = [rawReasoningAcc, split.reasoning].filter(Boolean).join("\n\n").trim();
-			const finalContent = split.content || "(응답 없음)";
-			context.logger?.info(`AI 스트리밍 수신 완료 (길이: ${finalContent.length}자)`);
 			return {
-				content: finalContent,
-				reasoning: finalReasoning
+				content: split.content || (assembledToolCalls.length > 0 ? "" : "(응답 없음)"),
+				reasoning: finalReasoning,
+				toolCalls: assembledToolCalls.length > 0 ? assembledToolCalls : void 0
 			};
 		} catch (err) {
 			if (signal.aborted) throw err;
@@ -547,6 +1227,105 @@ async function callAiChatApi(options) {
 	return {
 		content: "(응답 없음)",
 		reasoning: ""
+	};
+}
+async function callAiChatApi(options) {
+	const { context, apiUrl, apiKey, model, userPromptWithContext, history = [], attachedFiles = [], enableTools = true, signal, onDelta, onToolActivity, onRetryStep, onRetryWaitDone } = options;
+	const messages = [
+		{
+			role: "system",
+			content: SYSTEM_PROMPT
+		},
+		...history,
+		{
+			role: "user",
+			content: userPromptWithContext
+		}
+	];
+	const MAX_TOOL_ROUNDS = 6;
+	const toolLogs = [];
+	let toolsEnabled = enableTools;
+	const reasoningParts = [];
+	context.logger?.info(`AI 에이전트 요청 전송: 모델=${model}, 히스토리=${history.length}개, 도구=${toolsEnabled ? "ON" : "OFF"}`);
+	for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+		let turnRes;
+		try {
+			turnRes = await callSingleChatTurn({
+				context,
+				apiUrl,
+				apiKey,
+				model,
+				messages,
+				tools: toolsEnabled ? AGENT_TOOLS : void 0,
+				signal,
+				onDelta,
+				onRetryStep,
+				onRetryWaitDone
+			});
+		} catch (err) {
+			const msg = String(err?.message || err);
+			if (toolsEnabled && round === 0 && /API 오류 \((?:400|404|422)\)/i.test(msg) && /tool|function|unsupported|not support/i.test(msg)) {
+				context.logger?.info(`모델(${model})이 Tool Calling을 지원하지 않아 일반 모드로 자동 폴백합니다.`);
+				toolsEnabled = false;
+				turnRes = await callSingleChatTurn({
+					context,
+					apiUrl,
+					apiKey,
+					model,
+					messages,
+					tools: void 0,
+					signal,
+					onDelta,
+					onRetryStep,
+					onRetryWaitDone
+				});
+			} else throw err;
+		}
+		if (turnRes.reasoning) reasoningParts.push(turnRes.reasoning);
+		if (!turnRes.toolCalls || turnRes.toolCalls.length === 0) {
+			context.logger?.info(`AI 응답 완료 (길이: ${turnRes.content.length}자, 도구 호출: ${toolLogs.length}회)`);
+			return {
+				content: turnRes.content,
+				reasoning: reasoningParts.join("\n\n").trim(),
+				toolLogs: toolLogs.length > 0 ? toolLogs : void 0
+			};
+		}
+		messages.push({
+			role: "assistant",
+			content: turnRes.content || null,
+			tool_calls: turnRes.toolCalls
+		});
+		for (const tc of turnRes.toolCalls) {
+			if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+			onToolActivity?.("start", tc.function.name, tc.function.arguments);
+			const execResult = await executeAgentTool(context, tc.function.name, tc.function.arguments, attachedFiles);
+			toolLogs.push(execResult.log);
+			onToolActivity?.("done", tc.function.name, `${execResult.log.argsSummary} → ${execResult.log.resultSummary}`);
+			messages.push({
+				role: "tool",
+				tool_call_id: tc.id,
+				name: tc.function.name,
+				content: execResult.content
+			});
+		}
+	}
+	const finalRes = await callSingleChatTurn({
+		context,
+		apiUrl,
+		apiKey,
+		model,
+		messages,
+		tools: void 0,
+		signal,
+		onDelta,
+		onRetryStep,
+		onRetryWaitDone
+	});
+	if (finalRes.reasoning) reasoningParts.push(finalRes.reasoning);
+	return {
+		content: finalRes.content,
+		reasoning: reasoningParts.join("\n\n").trim(),
+		toolLogs: toolLogs.length > 0 ? toolLogs : void 0
 	};
 }
 //#endregion
@@ -1084,42 +1863,409 @@ function parseMarkdownToHtml(mdText) {
 }
 //#endregion
 //#region default-plugins/ai-assistant/message-renderer.ts
+var LANG_EXT_GROUPS = {
+	ini: ["ini", "cfg"],
+	cfg: ["ini", "cfg"],
+	migoto: ["ini", "cfg"],
+	hlsl: [
+		"hlsl",
+		"fx",
+		"fxh",
+		"psh",
+		"vsh",
+		"glsl"
+	],
+	fx: [
+		"hlsl",
+		"fx",
+		"fxh"
+	],
+	glsl: ["glsl", "hlsl"],
+	py: ["py"],
+	python: ["py"],
+	json: ["json"],
+	js: [
+		"js",
+		"mjs",
+		"cjs"
+	],
+	javascript: [
+		"js",
+		"mjs",
+		"cjs"
+	],
+	ts: ["ts", "mts"],
+	typescript: ["ts", "mts"],
+	txt: ["txt", "md"]
+};
+function getFileExt(fileName) {
+	const clean = fileName.split(/[\\/]/).pop() || fileName;
+	const dot = clean.lastIndexOf(".");
+	return dot !== -1 ? clean.slice(dot + 1).toLowerCase() : "";
+}
+function isIniFileName(fileName) {
+	const ext = getFileExt(fileName);
+	return ext === "ini" || ext === "cfg";
+}
+function isLangMatchingFile(lang, fileName) {
+	const normLang = (lang || "").trim().toLowerCase();
+	const ext = getFileExt(fileName);
+	if (!normLang || !ext) return true;
+	const exts = LANG_EXT_GROUPS[normLang];
+	if (!exts) return ext === normLang;
+	return exts.includes(ext);
+}
+function stripOuterCodeFence(raw) {
+	const trimmed = raw.trim();
+	const m = /^```[^\r\n]*\r?\n([\s\S]*?)```$/m.exec(trimmed);
+	if (m && trimmed.startsWith("```") && trimmed.endsWith("```")) return m[1].trim();
+	return trimmed;
+}
+function parseTagAttributes(attrStr) {
+	const attrs = {};
+	const re = /([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
+	let m;
+	while ((m = re.exec(attrStr)) !== null) attrs[m[1].toLowerCase()] = (m[2] ?? m[3] ?? m[4] ?? "").trim();
+	return attrs;
+}
 /**
-* INI 섹션을 병합해 에디터 메모리 버퍼에만 즉시 적용합니다 (디스크 자동 저장 안 함).
+* AI 응답 텍스트를 사용자 코멘트 세그먼트와 구조화된 <migoto-edit> 작업 세그먼트로 분리합니다.
+* 스트리밍 중 아직 닫히지 않은 <migoto-edit ...> 태그도 안전하게 처리합니다.
 */
-function executeSmartApply(context, codeContent, isAuto = false) {
-	const currentText = context.editor.getText();
-	const mergeResult = context.ini.merge(currentText, codeContent);
-	context.editor.setText(mergeResult.newText);
-	const prefix = isAuto ? "[자동 반영] " : "";
-	const replacedCount = mergeResult.replacedSections.length;
-	const addedCount = mergeResult.addedSections.length;
-	if (replacedCount > 0 && addedCount > 0) context.ui.showToast(`${prefix}${replacedCount}개 섹션 교체 및 ${addedCount}개 섹션 추가됨 (저장: Ctrl+S, 되돌리기: Ctrl+Z)`, "info");
-	else if (replacedCount > 0) context.ui.showToast(`${prefix}${replacedCount}개 섹션이 반영되었습니다. (저장: Ctrl+S, 되돌리기: Ctrl+Z)`, "info");
-	else if (addedCount > 0) context.ui.showToast(`${prefix}${addedCount}개 섹션이 추가되었습니다. (저장: Ctrl+S, 되돌리기: Ctrl+Z)`, "info");
-	else context.ui.showToast(`${prefix}에디터 내용이 갱신되었습니다. (저장: Ctrl+S, 되돌리기: Ctrl+Z)`, "info");
+function parseMigotoResponseSegments(text, isStreaming = false) {
+	const segments = [];
+	const completeRe = /<migoto-edit\b([^>]*)>([\s\S]*?)<\/migoto-edit>/gi;
+	let lastIdx = 0;
+	let match;
+	while ((match = completeRe.exec(text)) !== null) {
+		const before = text.slice(lastIdx, match.index);
+		if (before.trim()) segments.push({
+			type: "comment",
+			text: before
+		});
+		const attrs = parseTagAttributes(match[1] || "");
+		const file = attrs.file || "";
+		const mode = attrs.mode === "replace" || attrs.mode === "merge" || attrs.mode === "patch" || attrs.mode === "create" ? attrs.mode : file && !isIniFileName(file) ? "replace" : "merge";
+		const summary = attrs.summary || "";
+		const code = stripOuterCodeFence(match[2] || "");
+		segments.push({
+			type: "edit",
+			action: {
+				file,
+				mode,
+				summary,
+				code
+			}
+		});
+		lastIdx = match.index + match[0].length;
+	}
+	const tail = text.slice(lastIdx);
+	if (tail) {
+		const openMatch = isStreaming ? /<migoto-edit\b([^>]*)>([\s\S]*)$/i.exec(tail) : null;
+		if (openMatch) {
+			const beforeOpen = tail.slice(0, openMatch.index);
+			if (beforeOpen.trim()) segments.push({
+				type: "comment",
+				text: beforeOpen
+			});
+			const attrs = parseTagAttributes(openMatch[1] || "");
+			const file = attrs.file || "";
+			const mode = attrs.mode === "replace" || attrs.mode === "merge" || attrs.mode === "patch" || attrs.mode === "create" ? attrs.mode : file && !isIniFileName(file) ? "replace" : "merge";
+			segments.push({
+				type: "edit",
+				action: {
+					file,
+					mode,
+					summary: attrs.summary || "",
+					code: (openMatch[2] || "").replace(/^\r?\n/, "")
+				},
+				isIncomplete: true
+			});
+		} else if (tail.trim()) {
+			const cleanedTail = isStreaming ? tail.replace(/<migoto-edit\b[^>]*$/i, "") : tail;
+			if (cleanedTail.trim()) segments.push({
+				type: "comment",
+				text: cleanedTail
+			});
+		}
+	}
+	return segments;
+}
+/**
+* 코드 펜스 헤더(예: `hlsl:RobinSheerFabric.hlsl`), 직전 문맥, 첫 줄 주석에서 언어와 대상 파일명을 추론합니다.
+*/
+function parseCodeBlockMeta(fenceHeader, textBefore, codeContent) {
+	const header = (fenceHeader || "").trim();
+	let lang = "";
+	let fileHint;
+	if (header) {
+		const colonIdx = header.indexOf(":");
+		if (colonIdx !== -1) {
+			lang = header.slice(0, colonIdx).trim().toLowerCase();
+			fileHint = header.slice(colonIdx + 1).trim().replace(/^["'`]|["'`]$/g, "");
+		} else if (/\s+/.test(header)) {
+			const parts = header.split(/\s+/);
+			lang = parts[0].toLowerCase();
+			const second = parts[1]?.replace(/^["'`]|["'`]$/g, "");
+			if (second && /\.[a-z0-9]{1,8}$/i.test(second)) fileHint = second;
+		} else if (/\.[a-z0-9]{1,8}$/i.test(header)) {
+			fileHint = header;
+			lang = getFileExt(header);
+		} else lang = header.toLowerCase();
+	}
+	if (!fileHint) {
+		const firstLine = (codeContent.split(/\r?\n/, 1)[0] || "").trim();
+		const commentMatch = /^(?:\/\/|;|#)\s*(?:file\s*:\s*)?([^\s"'`]+\.(?:ini|hlsl|fx|fxh|py|json|js|ts|txt|cfg))\b/i.exec(firstLine);
+		if (commentMatch) fileHint = commentMatch[1];
+	}
+	if (!fileHint && textBefore) {
+		const tailLines = textBefore.trim().split(/\r?\n/).slice(-2).join(" ");
+		const mentionMatches = Array.from(tailLines.matchAll(/[`*]([a-zA-Z0-9_.\-\\/]+\.(?:ini|hlsl|fx|fxh|py|json|js|ts|txt|cfg))[`*]/gi));
+		if (mentionMatches.length > 0) fileHint = mentionMatches[mentionMatches.length - 1][1];
+	}
+	if (!lang) {
+		if (fileHint) lang = getFileExt(fileHint);
+		else if (/^\s*\[(?:Constants|Key|Present|TextureOverride|ShaderOverride|Resource|CommandList|CustomShader)/im.test(codeContent)) lang = "ini";
+		else if (/\b(?:float[234]|cbuffer|Texture2D|SamplerState|SV_Target|SV_Position|TEXCOORD\d*)\b/.test(codeContent)) lang = "hlsl";
+	}
+	return {
+		lang,
+		fileHint
+	};
+}
+/**
+* 코드 블록 또는 <migoto-edit>가 적용되어야 할 대상 파일을 첨부 파일 목록과 열린 탭에서 매칭합니다.
+*/
+function resolveTargetForCodeBlock(context, meta, attachedFiles = []) {
+	const activeFile = context.workspace.getCurrentFile();
+	const activeName = activeFile?.name || "document.ini";
+	const activePath = activeFile?.path || null;
+	const openTabs = typeof context.workspace.getOpenTabs === "function" ? context.workspace.getOpenTabs() : [];
+	const norm = (p) => p.replace(/\\/g, "/").toLowerCase();
+	const baseName = (p) => (p.replace(/\\/g, "/").split("/").pop() || p).toLowerCase();
+	const findOpenTab = (path, name) => {
+		const targetPath = path ? norm(path) : "";
+		const targetBase = baseName(name);
+		return openTabs.find((t) => {
+			if (targetPath && t.path && norm(t.path) === targetPath) return true;
+			if (baseName(t.title) === targetBase) return true;
+			return false;
+		});
+	};
+	const isSameAsActive = (path, name) => {
+		if (path && activePath && norm(path) === norm(activePath)) return true;
+		return baseName(name) === baseName(activeName);
+	};
+	const candidates = [];
+	const seen = /* @__PURE__ */ new Set();
+	for (const af of attachedFiles) {
+		const key = norm(af.path || af.name);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		const tab = findOpenTab(af.path, af.name);
+		candidates.push({
+			name: af.name,
+			path: af.path || tab?.path || null,
+			tabId: tab?.id,
+			isAttached: true
+		});
+	}
+	for (const tab of openTabs) {
+		if (tab.kind && tab.kind !== "text" && tab.kind !== "editor") continue;
+		const key = norm(tab.path || tab.title);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		candidates.push({
+			name: tab.title,
+			path: tab.path,
+			tabId: tab.id,
+			isAttached: false
+		});
+	}
+	if (meta.fileHint) {
+		const hintNorm = norm(meta.fileHint);
+		const hintBase = baseName(meta.fileHint);
+		const matched = candidates.find((c) => c.path && (norm(c.path) === hintNorm || norm(c.path).endsWith(`/${hintNorm}`)) || baseName(c.name) === hintBase);
+		if (matched) return {
+			name: matched.name,
+			path: matched.path,
+			tabId: matched.tabId,
+			isCurrentActive: isSameAsActive(matched.path, matched.name)
+		};
+		return {
+			name: meta.fileHint.split(/[\\/]/).pop() || meta.fileHint,
+			path: meta.fileHint,
+			isCurrentActive: false
+		};
+	}
+	if (meta.lang && !isLangMatchingFile(meta.lang, activeName)) {
+		const langMatchedAttached = candidates.find((c) => c.isAttached && isLangMatchingFile(meta.lang, c.name));
+		if (langMatchedAttached) return {
+			name: langMatchedAttached.name,
+			path: langMatchedAttached.path,
+			tabId: langMatchedAttached.tabId,
+			isCurrentActive: isSameAsActive(langMatchedAttached.path, langMatchedAttached.name)
+		};
+		const langMatchedTab = candidates.find((c) => isLangMatchingFile(meta.lang, c.name));
+		if (langMatchedTab) return {
+			name: langMatchedTab.name,
+			path: langMatchedTab.path,
+			tabId: langMatchedTab.tabId,
+			isCurrentActive: isSameAsActive(langMatchedTab.path, langMatchedTab.name)
+		};
+		return {
+			name: activeName,
+			path: activePath,
+			isCurrentActive: true,
+			mismatchWarning: true
+		};
+	}
+	return {
+		name: activeName,
+		path: activePath,
+		isCurrentActive: true
+	};
+}
+async function ensureTargetTabFocused(context, target, lang) {
+	if (target.mismatchWarning) {
+		if (!await context.ui.confirm({
+			title: "대상 파일 형식 불일치",
+			message: `이 코드(${lang.toUpperCase()})와 현재 열린 파일(${target.name})의 형식이 다릅니다.\n그래도 "${target.name}"에 적용할까요?`,
+			confirmText: "적용",
+			cancelText: "취소"
+		})) return false;
+	}
+	if (!target.isCurrentActive) {
+		if (target.tabId && typeof context.workspace.focusTab === "function") context.workspace.focusTab(target.tabId);
+		else if (target.path && typeof context.workspace.openFile === "function") {
+			let openPath = target.path;
+			if (!openPath.includes("/") && !openPath.includes("\\") && typeof context.workspace.findFiles === "function") try {
+				const found = await context.workspace.findFiles(`**/${openPath}`, { maxResults: 1 });
+				if (found.length > 0) openPath = found[0];
+			} catch {}
+			await context.workspace.openFile(openPath);
+		}
+	}
 	return true;
 }
 /**
-* INI 섹션을 병합한 결과를 에디터 인라인 Diff 리뷰로 제안합니다.
+* <<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE 형식의 부분 패치 블록을 원본 텍스트에 적용합니다.
+*/
+function applySearchReplacePatch(originalText, patchContent) {
+	const eol = originalText.includes("\r\n") ? "\r\n" : "\n";
+	let working = originalText.replace(/\r\n/g, "\n");
+	const normPatch = patchContent.replace(/\r\n/g, "\n");
+	const blockRe = /<<<<<<<\s*SEARCH\s*\n([\s\S]*?)\n=======\s*\n([\s\S]*?)\n>>>>>>>\s*REPLACE/g;
+	let appliedCount = 0;
+	let failedCount = 0;
+	let m;
+	while ((m = blockRe.exec(normPatch)) !== null) {
+		const searchStr = m[1];
+		const replaceStr = m[2];
+		const exactIdx = working.indexOf(searchStr);
+		if (exactIdx !== -1) {
+			working = working.slice(0, exactIdx) + replaceStr + working.slice(exactIdx + searchStr.length);
+			appliedCount++;
+			continue;
+		}
+		const srcLines = working.split("\n");
+		const searchLines = searchStr.split("\n").map((l) => l.trim());
+		let matchedStart = -1;
+		if (searchLines.length > 0 && searchLines.some((l) => l.length > 0)) for (let i = 0; i <= srcLines.length - searchLines.length; i++) {
+			let allMatch = true;
+			for (let j = 0; j < searchLines.length; j++) if (srcLines[i + j].trim() !== searchLines[j]) {
+				allMatch = false;
+				break;
+			}
+			if (allMatch) {
+				matchedStart = i;
+				break;
+			}
+		}
+		if (matchedStart !== -1) {
+			srcLines.splice(matchedStart, searchLines.length, ...replaceStr.split("\n"));
+			working = srcLines.join("\n");
+			appliedCount++;
+		} else failedCount++;
+	}
+	return {
+		newText: eol === "\r\n" ? working.replace(/\n/g, "\r\n") : working,
+		appliedCount,
+		failedCount
+	};
+}
+function buildProposedTextForTarget(context, targetFileName, codeContent, explicitMode) {
+	const currentText = context.editor.getText();
+	if (explicitMode === "patch" || /<<<<<<<\s*SEARCH\b/.test(codeContent)) {
+		const patchRes = applySearchReplacePatch(currentText, codeContent);
+		return {
+			newText: patchRes.newText,
+			isIniMerge: false,
+			replacedCount: 0,
+			addedCount: 0,
+			patchApplied: patchRes.appliedCount,
+			patchFailed: patchRes.failedCount
+		};
+	}
+	if (explicitMode === "merge" ? isIniFileName(targetFileName) : explicitMode === "replace" ? false : isIniFileName(targetFileName)) {
+		const mergeResult = context.ini.merge(currentText, codeContent);
+		return {
+			newText: mergeResult.newText,
+			isIniMerge: true,
+			replacedCount: mergeResult.replacedSections.length,
+			addedCount: mergeResult.addedSections.length
+		};
+	}
+	return {
+		newText: codeContent,
+		isIniMerge: false,
+		replacedCount: 0,
+		addedCount: 0
+	};
+}
+/**
+* 대상 파일 탭으로 전환 후 에디터 메모리 버퍼에만 즉시 적용합니다 (디스크 자동 저장 안 함).
+*/
+async function executeSmartApply(context, codeContent, isAuto = false, meta, attachedFiles = []) {
+	const target = resolveTargetForCodeBlock(context, meta || { lang: "" }, attachedFiles);
+	if (!await ensureTargetTabFocused(context, target, meta?.lang || "")) return false;
+	const built = buildProposedTextForTarget(context, target.name, codeContent, meta?.explicitMode);
+	context.editor.setText(built.newText);
+	const prefix = isAuto ? "[자동 반영] " : "";
+	if (built.isIniMerge) {
+		if (built.replacedCount > 0 && built.addedCount > 0) context.ui.showToast(`${prefix}${target.name}: ${built.replacedCount}개 섹션 교체, ${built.addedCount}개 추가 (저장: Ctrl+S)`, "info");
+		else if (built.replacedCount > 0) context.ui.showToast(`${prefix}${target.name}: ${built.replacedCount}개 섹션 반영됨 (저장: Ctrl+S)`, "info");
+		else if (built.addedCount > 0) context.ui.showToast(`${prefix}${target.name}: ${built.addedCount}개 섹션 추가됨 (저장: Ctrl+S)`, "info");
+		else context.ui.showToast(`${prefix}${target.name} 내용이 갱신되었습니다. (저장: Ctrl+S)`, "info");
+	} else context.ui.showToast(`${prefix}${target.name} 내용이 에디터에 반영되었습니다. (저장: Ctrl+S)`, "info");
+	return true;
+}
+/**
+* 대상 파일 탭으로 자동 전환한 뒤 에디터 인라인 Diff 리뷰로 제안합니다.
 * 수락 시에도 에디터 메모리 내용만 변경되며, 디스크 저장은 사용자가 Ctrl+S로 따로 수행합니다.
 */
-async function executeDiffReview(context, codeContent) {
+async function executeDiffReview(context, codeContent, meta, attachedFiles = []) {
+	const target = resolveTargetForCodeBlock(context, meta || { lang: "" }, attachedFiles);
+	if (!await ensureTargetTabFocused(context, target, meta?.lang || "")) return false;
 	const currentText = context.editor.getText();
-	const mergeResult = context.ini.merge(currentText, codeContent);
-	if (mergeResult.newText === currentText) {
-		context.ui.showToast("현재 에디터 내용과 동일하여 변경할 항목이 없습니다.", "info");
+	const built = buildProposedTextForTarget(context, target.name, codeContent, meta?.explicitMode);
+	if (built.patchFailed && built.patchFailed > 0 && !built.patchApplied) {
+		context.ui.showToast(`"${target.name}"에서 패치할 원본 코드 위치를 찾지 못했습니다. (대상 파일 내용을 확인하세요)`, "warn");
+		return false;
+	}
+	if (built.newText === currentText) {
+		context.ui.showToast(`"${target.name}"의 현재 내용과 동일하여 변경할 항목이 없습니다.`, "info");
 		return false;
 	}
 	if (typeof context.editor.proposeChanges === "function") {
-		if ((await context.editor.proposeChanges(mergeResult.newText, { title: "AI 제안 변경 사항 검토" }))?.accepted) {
-			context.ui.showToast("변경 사항이 에디터에 반영되었습니다. 저장하려면 Ctrl+S를 누르세요.", "info");
+		if ((await context.editor.proposeChanges(built.newText, { title: `AI 제안 변경 사항 검토 (${target.name})` }))?.accepted) {
+			context.ui.showToast(`"${target.name}" 변경 사항이 에디터에 반영되었습니다. 저장하려면 Ctrl+S를 누르세요.`, "info");
 			return true;
 		}
-		context.ui.showToast("변경 사항이 취소되었습니다.", "info");
+		context.ui.showToast(`"${target.name}" 변경 사항이 취소되었습니다.`, "info");
 		return false;
 	}
-	return executeSmartApply(context, codeContent, false);
+	return await executeSmartApply(context, codeContent, false, meta, attachedFiles);
 }
 function renderThinkingBlock(targetEl, reasoning, isStreaming = false) {
 	if (!reasoning || !reasoning.trim()) return;
@@ -1135,12 +2281,120 @@ function renderThinkingBlock(targetEl, reasoning, isStreaming = false) {
 	details.append(summary, body);
 	targetEl.append(details);
 }
-function renderAssistantContent(context, targetEl, text, options) {
-	targetEl.replaceChildren();
-	const onSmartApply = options?.onSmartApply ?? ((c, a) => executeSmartApply(context, c, a));
-	const onDiffReview = options?.onDiffReview ?? ((c) => executeDiffReview(context, c));
-	if (options?.reasoning) renderThinkingBlock(targetEl, options.reasoning, options.isStreaming);
-	const codeBlockRegex = /```(?:[a-zA-Z0-9_-]+)?([\s\S]*?)```/g;
+/**
+* 워크스페이스 폴더에 새 파일을 생성하고 에디터 탭으로 엽니다.
+* 이미 같은 경로에 파일이 존재하면 실수 덮어쓰기를 막기 위해 해당 파일을 열어 인라인 Diff 리뷰로 전환합니다.
+*/
+async function executeCreateFile(context, codeContent, relOrAbsPath) {
+	const clean = (relOrAbsPath || "").trim().replace(/^["']|["']$/g, "").replace(/\\/g, "/").replace(/^\/+/, "");
+	if (!clean) {
+		context.ui.showToast("생성할 파일 경로가 지정되지 않았습니다.", "warn");
+		return false;
+	}
+	const curFolder = typeof context.workspace.getCurrentFolder === "function" ? context.workspace.getCurrentFolder() : null;
+	const targetPath = /^[a-zA-Z]:\//.test(clean) || relOrAbsPath.startsWith("/") ? relOrAbsPath.replace(/\\/g, "/") : curFolder ? `${curFolder.replace(/\\/g, "/").replace(/\/+$/, "")}/${clean}` : clean;
+	let alreadyExists = false;
+	if (typeof context.workspace.readTextFile === "function") try {
+		await context.workspace.readTextFile(targetPath);
+		alreadyExists = true;
+	} catch {
+		alreadyExists = false;
+	}
+	if (alreadyExists) {
+		if (typeof context.workspace.openFile === "function") await context.workspace.openFile(targetPath);
+		context.ui.showToast(`"${clean}" 파일이 이미 존재하여 인라인 Diff 리뷰로 전환합니다.`, "info");
+		return await executeDiffReview(context, codeContent, {
+			lang: getFileExt(clean),
+			fileHint: targetPath,
+			explicitMode: "replace"
+		});
+	}
+	if (typeof context.workspace.writeTextFile !== "function") {
+		context.ui.showToast("현재 환경에서는 파일 생성 API를 사용할 수 없습니다.", "warn");
+		return false;
+	}
+	try {
+		await context.workspace.writeTextFile(targetPath, codeContent);
+		if (typeof context.workspace.openFile === "function") await context.workspace.openFile(targetPath);
+		context.ui.showToast(`새 파일 "${clean}"이(가) 생성되어 열렸습니다.`, "info");
+		return true;
+	} catch (err) {
+		context.ui.showToast(`파일 생성 실패: ${err?.message || err}`, "error");
+		return false;
+	}
+}
+/**
+* 응답에서 자동 Diff 리뷰할 편집 작업 목록을 추출합니다.
+* 구조화된 <migoto-edit> 블록을 우선 사용하고(mode="create"는 수동 확인용으로 제외), 없으면 마크다운 코드 블록으로 폴백합니다.
+*/
+function extractCodeBlocks(text) {
+	const structuredEdits = parseMigotoResponseSegments(text, false).filter((s) => s.type === "edit" && Boolean(s.action.code) && s.action.mode !== "create").map((s) => ({
+		code: s.action.code,
+		meta: {
+			lang: getFileExt(s.action.file),
+			fileHint: s.action.file || void 0,
+			explicitMode: s.action.mode,
+			summary: s.action.summary || void 0
+		}
+	}));
+	if (structuredEdits.length > 0) return structuredEdits;
+	const blocks = [];
+	const codeBlockRegex = /```([^\r\n]*)\r?\n([\s\S]*?)```/g;
+	let lastIdx = 0;
+	let match;
+	while ((match = codeBlockRegex.exec(text)) !== null) {
+		const textBefore = text.slice(lastIdx, match.index);
+		const fenceHeader = match[1] || "";
+		const code = match[2].trim();
+		if (code) blocks.push({
+			code,
+			meta: parseCodeBlockMeta(fenceHeader, textBefore, code)
+		});
+		lastIdx = match.index + match[0].length;
+	}
+	return blocks;
+}
+function appendCodeActionBar(context, codeBox, codeContent, meta, resolvedTarget, onDiffReview, onSmartApply) {
+	const btnBar = document.createElement("div");
+	btnBar.className = "ai-code-bar";
+	const targetBadge = document.createElement("span");
+	targetBadge.className = `ai-code-target-badge${resolvedTarget.mismatchWarning ? " is-warn" : ""}`;
+	targetBadge.textContent = resolvedTarget.mismatchWarning ? `⚠ ${resolvedTarget.name}` : `→ ${resolvedTarget.name}`;
+	targetBadge.title = resolvedTarget.mismatchWarning ? `코드 형식(${meta.lang || "unknown"})과 현재 파일(${resolvedTarget.name})이 다릅니다` : `적용 대상 파일: ${resolvedTarget.path || resolvedTarget.name}`;
+	const diffBtn = document.createElement("button");
+	diffBtn.className = "small-btn ai-diff-btn";
+	diffBtn.textContent = "Diff 리뷰";
+	diffBtn.title = `"${resolvedTarget.name}" 파일에서 변경 구간을 Diff로 검토 후 수락/거절합니다 (메모리 반영, 별도 저장)`;
+	diffBtn.onclick = () => {
+		onDiffReview(codeContent, meta);
+	};
+	const applyBtn = document.createElement("button");
+	applyBtn.className = "small-btn ai-apply-btn";
+	applyBtn.textContent = "바로 적용";
+	applyBtn.title = `"${resolvedTarget.name}" 파일의 에디터 메모리에 바로 반영합니다 (저장: Ctrl+S)`;
+	applyBtn.onclick = () => {
+		onSmartApply(codeContent, false, meta);
+	};
+	const insertBtn = document.createElement("button");
+	insertBtn.className = "small-btn";
+	insertBtn.textContent = "커서 삽입";
+	insertBtn.title = "현재 에디터 커서 위치에 코드를 삽입합니다";
+	insertBtn.onclick = () => {
+		context.editor.insertText(codeContent + "\n");
+		context.ui.showToast("에디터 커서에 코드가 삽입되었습니다.", "info");
+	};
+	const copyBtn = document.createElement("button");
+	copyBtn.className = "small-btn";
+	copyBtn.textContent = "복사";
+	copyBtn.onclick = () => {
+		navigator.clipboard.writeText(codeContent);
+		context.ui.showToast("클립보드에 복사되었습니다.", "info");
+	};
+	btnBar.append(targetBadge, diffBtn, applyBtn, insertBtn, copyBtn);
+	codeBox.append(btnBar);
+}
+function renderCommentWithMarkdownFallback(context, targetEl, text, attachedFiles, isStreaming, onDiffReview, onSmartApply) {
+	const codeBlockRegex = /```([^\r\n]*)\r?\n([\s\S]*?)```/g;
 	let lastIdx = 0;
 	let match;
 	while ((match = codeBlockRegex.exec(text)) !== null) {
@@ -1151,53 +2405,22 @@ function renderAssistantContent(context, targetEl, text, options) {
 			mdDiv.innerHTML = parseMarkdownToHtml(textBefore.trim());
 			targetEl.append(mdDiv);
 		}
-		const codeContent = match[1].trim();
+		const fenceHeader = match[1] || "";
+		const codeContent = match[2].trim();
+		const meta = parseCodeBlockMeta(fenceHeader, textBefore, codeContent);
+		const resolvedTarget = resolveTargetForCodeBlock(context, meta, attachedFiles);
 		const codeBox = document.createElement("div");
 		codeBox.className = "ai-code-block";
 		const pre = document.createElement("pre");
 		pre.textContent = codeContent;
 		codeBox.append(pre);
-		if (!options?.isStreaming) {
-			const btnBar = document.createElement("div");
-			btnBar.className = "ai-code-bar";
-			const diffBtn = document.createElement("button");
-			diffBtn.className = "small-btn ai-diff-btn";
-			diffBtn.textContent = "Diff 리뷰";
-			diffBtn.title = "에디터에서 변경 구간을 Diff로 검토 후 수락/거절합니다 (메모리 반영, 별도 저장)";
-			diffBtn.onclick = () => {
-				onDiffReview(codeContent);
-			};
-			const applyBtn = document.createElement("button");
-			applyBtn.className = "small-btn ai-apply-btn";
-			applyBtn.textContent = "바로 적용";
-			applyBtn.title = "현재 열린 파일의 해당 섹션을 에디터 메모리에 바로 반영합니다 (저장: Ctrl+S)";
-			applyBtn.onclick = () => {
-				onSmartApply(codeContent, false);
-			};
-			const insertBtn = document.createElement("button");
-			insertBtn.className = "small-btn";
-			insertBtn.textContent = "커서 삽입";
-			insertBtn.title = "현재 에디터 커서 위치에 코드를 삽입합니다";
-			insertBtn.onclick = () => {
-				context.editor.insertText(codeContent + "\n");
-				context.ui.showToast("에디터 커서에 코드가 삽입되었습니다.", "info");
-			};
-			const copyBtn = document.createElement("button");
-			copyBtn.className = "small-btn";
-			copyBtn.textContent = "복사";
-			copyBtn.onclick = () => {
-				navigator.clipboard.writeText(codeContent);
-				context.ui.showToast("클립보드에 복사되었습니다.", "info");
-			};
-			btnBar.append(diffBtn, applyBtn, insertBtn, copyBtn);
-			codeBox.append(btnBar);
-		}
+		if (!isStreaming) appendCodeActionBar(context, codeBox, codeContent, meta, resolvedTarget, onDiffReview, onSmartApply);
 		targetEl.append(codeBox);
 		lastIdx = match.index + match[0].length;
 	}
 	const remaining = text.slice(lastIdx);
 	if (remaining.trim()) {
-		const openFenceIdx = options?.isStreaming ? remaining.indexOf("```") : -1;
+		const openFenceIdx = isStreaming ? remaining.indexOf("```") : -1;
 		if (openFenceIdx !== -1) {
 			const beforeFence = remaining.slice(0, openFenceIdx).trim();
 			if (beforeFence) {
@@ -1206,7 +2429,7 @@ function renderAssistantContent(context, targetEl, text, options) {
 				mdDiv.innerHTML = parseMarkdownToHtml(beforeFence);
 				targetEl.append(mdDiv);
 			}
-			const afterFence = remaining.slice(openFenceIdx + 3).replace(/^[a-zA-Z0-9_-]*\r?\n?/, "");
+			const afterFence = remaining.slice(openFenceIdx + 3).replace(/^[^\r\n]*\r?\n?/, "");
 			const codeBox = document.createElement("div");
 			codeBox.className = "ai-code-block";
 			const pre = document.createElement("pre");
@@ -1220,7 +2443,100 @@ function renderAssistantContent(context, targetEl, text, options) {
 			targetEl.append(mdDiv);
 		}
 	}
-	if (options?.isStreaming) {
+}
+function renderToolLogsBlock(targetEl, toolLogs) {
+	if (!toolLogs || toolLogs.length === 0) return;
+	const details = document.createElement("details");
+	details.className = "ai-tools-box";
+	const summary = document.createElement("summary");
+	summary.className = "ai-tools-summary";
+	summary.textContent = `에이전트 도구 실행 ${toolLogs.length}건`;
+	const list = document.createElement("div");
+	list.className = "ai-tools-list";
+	for (const log of toolLogs) {
+		const row = document.createElement("div");
+		row.className = `ai-tools-item${log.ok ? "" : " is-err"}`;
+		row.textContent = `${log.ok ? "✓" : "✕"} ${log.toolName}(${log.argsSummary}) → ${log.resultSummary}`;
+		list.append(row);
+	}
+	details.append(summary, list);
+	targetEl.append(details);
+}
+function renderAssistantContent(context, targetEl, text, options) {
+	targetEl.replaceChildren();
+	const isStreaming = Boolean(options?.isStreaming);
+	const attachedFiles = options?.attachedFiles ?? [];
+	const onSmartApply = options?.onSmartApply ?? ((c, a, m) => executeSmartApply(context, c, a, m, attachedFiles));
+	const onDiffReview = options?.onDiffReview ?? ((c, m) => executeDiffReview(context, c, m, attachedFiles));
+	if (options?.toolLogs && options.toolLogs.length > 0) renderToolLogsBlock(targetEl, options.toolLogs);
+	if (options?.reasoning) renderThinkingBlock(targetEl, options.reasoning, isStreaming);
+	const segments = parseMigotoResponseSegments(text, isStreaming);
+	for (const seg of segments) {
+		if (seg.type === "comment") {
+			renderCommentWithMarkdownFallback(context, targetEl, seg.text, attachedFiles, isStreaming, onDiffReview, onSmartApply);
+			continue;
+		}
+		const { action, isIncomplete } = seg;
+		const meta = {
+			lang: getFileExt(action.file),
+			fileHint: action.file || void 0,
+			explicitMode: action.mode,
+			summary: action.summary || void 0
+		};
+		const resolvedTarget = resolveTargetForCodeBlock(context, meta, attachedFiles);
+		const codeBox = document.createElement("div");
+		codeBox.className = "ai-code-block ai-edit-card";
+		const header = document.createElement("div");
+		header.className = "ai-edit-card-header";
+		const titleRow = document.createElement("div");
+		titleRow.className = "ai-edit-card-title-row";
+		const fileLabel = document.createElement("span");
+		fileLabel.className = "ai-edit-card-file";
+		fileLabel.textContent = isIncomplete ? `📝 ${action.file || resolvedTarget.name} 작성 중...` : action.mode === "create" ? `✨ ${action.file || "새 파일"}` : `📄 ${action.file || resolvedTarget.name}`;
+		const modeBadge = document.createElement("span");
+		modeBadge.className = `ai-edit-mode-badge ${action.mode === "replace" ? "is-replace" : action.mode === "patch" ? "is-patch" : action.mode === "create" ? "is-create" : "is-merge"}`;
+		modeBadge.textContent = action.mode === "replace" ? "파일 교체" : action.mode === "patch" ? "부분 패치" : action.mode === "create" ? "새 파일 생성" : "섹션 병합";
+		titleRow.append(fileLabel, modeBadge);
+		header.append(titleRow);
+		if (action.summary) {
+			const summaryEl = document.createElement("div");
+			summaryEl.className = "ai-edit-card-summary";
+			summaryEl.textContent = action.summary;
+			header.append(summaryEl);
+		}
+		codeBox.append(header);
+		const pre = document.createElement("pre");
+		pre.textContent = action.code;
+		codeBox.append(pre);
+		if (!isStreaming && !isIncomplete) {
+			if (action.mode === "create") {
+				const btnBar = document.createElement("div");
+				btnBar.className = "ai-code-bar";
+				const targetBadge = document.createElement("span");
+				targetBadge.className = "ai-code-target-badge";
+				targetBadge.textContent = `+ ${action.file || "새 파일"}`;
+				targetBadge.title = `생성될 파일 경로: ${action.file}`;
+				const createBtn = document.createElement("button");
+				createBtn.className = "small-btn ai-create-btn";
+				createBtn.textContent = "파일 생성 및 열기";
+				createBtn.title = `워크스페이스에 "${action.file}" 파일을 생성하고 에디터에서 엽니다`;
+				createBtn.onclick = () => {
+					executeCreateFile(context, action.code, action.file);
+				};
+				const copyBtn = document.createElement("button");
+				copyBtn.className = "small-btn";
+				copyBtn.textContent = "복사";
+				copyBtn.onclick = () => {
+					navigator.clipboard.writeText(action.code);
+					context.ui.showToast("클립보드에 복사되었습니다.", "info");
+				};
+				btnBar.append(targetBadge, createBtn, copyBtn);
+				codeBox.append(btnBar);
+			} else appendCodeActionBar(context, codeBox, action.code, meta, resolvedTarget, onDiffReview, onSmartApply);
+		}
+		targetEl.append(codeBox);
+	}
+	if (isStreaming) {
 		const cursor = document.createElement("span");
 		cursor.className = "ai-streaming-cursor";
 		targetEl.append(cursor);
@@ -1261,10 +2577,27 @@ function renderErrorActions(options) {
 //#endregion
 //#region default-plugins/ai-assistant/ui.ts
 var STORAGE_CHAT_HISTORY = "chat_history";
+var STORAGE_ATTACHED_FILES = "attached_files";
 var MAX_STORED_TURNS = 20;
-var MAX_STORED_PAYLOAD_CHARS = 12e3;
-var MAX_HISTORY_CHARS_PER_MSG = 4e3;
+var MAX_STORED_PAYLOAD_CHARS = 16e3;
+var MAX_HISTORY_CHARS_PER_MSG = 12e3;
 var IDLE_TIMEOUT_MS = 9e4;
+var activeExternalHandler = null;
+function dispatchAiEditorAction(promptText, attachCurrentFile = true) {
+	if (!activeExternalHandler) return false;
+	activeExternalHandler.prefillFromEditor(promptText, attachCurrentFile);
+	return true;
+}
+function estimateTokens(turns) {
+	let chars = 0;
+	for (const t of turns.slice(-6)) chars += (t.sentPayload || t.prompt || "").length + (t.reply || "").length;
+	return Math.round(chars / 3);
+}
+function formatTokenCount(tokens) {
+	if (tokens <= 0) return "0 tok";
+	if (tokens >= 1e3) return `~${(tokens / 1e3).toFixed(1)}k tok`;
+	return `~${tokens} tok`;
+}
 function ensureAiExtraStyles() {
 	if (typeof document === "undefined") return;
 	const styleId = "migoto-ai-assistant-v13-styles";
@@ -1444,6 +2777,281 @@ function ensureAiExtraStyles() {
       color: var(--fg);
       outline: none;
     }
+    .ai-attach-bar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px;
+      position: relative;
+      min-height: 22px;
+    }
+    .ai-attach-add-wrap {
+      position: relative;
+      flex-shrink: 0;
+    }
+    .ai-attach-add-btn {
+      height: 22px;
+      padding: 0 7px;
+      font-size: 11px;
+      color: var(--fg-dim);
+      background: var(--bg);
+      border: 1px dashed var(--border);
+      border-radius: 4px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      transition: all 0.12s;
+    }
+    .ai-attach-add-btn:hover {
+      color: var(--fg);
+      border-color: var(--accent);
+      background: rgba(139, 124, 246, 0.1);
+    }
+    .ai-attach-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      max-width: 170px;
+      height: 22px;
+      padding: 0 6px;
+      font-size: 10.5px;
+      color: var(--fg);
+      background: rgba(139, 124, 246, 0.14);
+      border: 1px solid rgba(139, 124, 246, 0.35);
+      border-radius: 4px;
+      box-sizing: border-box;
+    }
+    .ai-attach-chip.is-sent {
+      background: rgba(46, 160, 67, 0.14);
+      border-color: rgba(46, 160, 67, 0.38);
+    }
+    .ai-attach-chip-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .ai-attach-chip-tag {
+      font-size: 9px;
+      color: #86efac;
+      flex-shrink: 0;
+    }
+    .ai-attach-chip-remove {
+      background: transparent;
+      border: none;
+      color: var(--fg-dim);
+      cursor: pointer;
+      font-size: 11px;
+      line-height: 1;
+      padding: 0 2px;
+      flex-shrink: 0;
+    }
+    .ai-attach-chip-remove:hover {
+      color: #f87171;
+    }
+    .ai-attach-menu {
+      position: absolute;
+      bottom: calc(100% + 4px);
+      left: 0;
+      z-index: 60;
+      min-width: 210px;
+      max-width: 280px;
+      max-height: 240px;
+      overflow-y: auto;
+      background: var(--bg-elev, #181926);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      padding: 4px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .ai-attach-menu[hidden] {
+      display: none;
+    }
+    .ai-attach-menu-heading {
+      padding: 3px 6px;
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--fg-dim);
+      user-select: none;
+    }
+    .ai-attach-menu-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 7px;
+      font-size: 11px;
+      color: var(--fg);
+      background: transparent;
+      border: none;
+      border-radius: 4px;
+      cursor: pointer;
+      text-align: left;
+      width: 100%;
+    }
+    .ai-attach-menu-item:hover {
+      background: rgba(139, 124, 246, 0.16);
+    }
+    .ai-attach-menu-item-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+      min-width: 0;
+    }
+    .ai-attach-menu-check {
+      color: #86efac;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+    .ai-code-bar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .ai-code-target-badge {
+      margin-right: auto;
+      font-size: 10px;
+      color: var(--fg-dim);
+      max-width: 150px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      padding: 1px 4px;
+      border-radius: 3px;
+      background: rgba(255, 255, 255, 0.04);
+    }
+    .ai-code-target-badge.is-warn {
+      color: #fcd34d;
+      background: rgba(245, 158, 11, 0.14);
+    }
+    .ai-edit-card {
+      border-color: rgba(139, 124, 246, 0.35);
+    }
+    .ai-edit-card-header {
+      padding: 6px 8px;
+      background: rgba(139, 124, 246, 0.08);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .ai-edit-card-title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .ai-edit-card-file {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--fg);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .ai-edit-mode-badge {
+      font-size: 9.5px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      flex-shrink: 0;
+      font-weight: 600;
+    }
+    .ai-edit-mode-badge.is-merge {
+      background: rgba(139, 124, 246, 0.2);
+      color: #c7d2fe;
+    }
+    .ai-edit-mode-badge.is-replace {
+      background: rgba(56, 189, 248, 0.18);
+      color: #7dd3fc;
+    }
+    .ai-edit-mode-badge.is-patch {
+      background: rgba(46, 160, 67, 0.2);
+      color: #86efac;
+    }
+    .ai-edit-mode-badge.is-create {
+      background: rgba(236, 72, 153, 0.2);
+      color: #f9a8d4;
+    }
+    .ai-create-btn {
+      background: rgba(236, 72, 153, 0.22) !important;
+      color: #fbcfe8 !important;
+      border: 1px solid rgba(236, 72, 153, 0.45) !important;
+      font-weight: 600;
+    }
+    .ai-create-btn:hover {
+      background: rgba(236, 72, 153, 0.4) !important;
+      color: #ffffff !important;
+    }
+    .ai-edit-card-summary {
+      font-size: 10.5px;
+      color: var(--fg-dim);
+      line-height: 1.35;
+    }
+    .ai-tools-box {
+      margin-bottom: 6px;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: rgba(56, 189, 248, 0.05);
+      overflow: hidden;
+    }
+    .ai-tools-summary {
+      padding: 4px 8px;
+      font-size: 10.5px;
+      color: var(--fg-dim);
+      cursor: pointer;
+      user-select: none;
+    }
+    .ai-tools-list {
+      padding: 4px 8px 6px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .ai-tools-item {
+      font-family: 'Cascadia Code', Consolas, monospace;
+      font-size: 10px;
+      color: var(--fg-dim);
+      overflow-wrap: anywhere;
+    }
+    .ai-tools-item.is-err {
+      color: #fca5a5;
+    }
+    .ai-token-badge {
+      font-size: 10px;
+      color: var(--fg-dim);
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.04);
+      white-space: nowrap;
+      align-self: center;
+      margin-left: auto;
+    }
+    .ai-meta-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .ai-regen-btn {
+      background: transparent;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      color: var(--fg-dim);
+      font-size: 10px;
+      padding: 1px 6px;
+      cursor: pointer;
+      transition: all 0.12s;
+    }
+    .ai-regen-btn:hover {
+      color: var(--fg);
+      border-color: var(--accent);
+      background: rgba(139, 124, 246, 0.14);
+    }
   `;
 }
 function buildAiAssistantView(context, container) {
@@ -1466,12 +3074,19 @@ function buildAiAssistantView(context, container) {
 	const btnTabSettings = document.createElement("button");
 	btnTabSettings.className = "ai-subtab-btn";
 	btnTabSettings.textContent = "설정";
+	const tokenBadge = document.createElement("span");
+	tokenBadge.className = "ai-token-badge";
+	tokenBadge.title = "현재 멀티턴 대화 히스토리의 대략적 컨텍스트 토큰 수";
+	tokenBadge.textContent = formatTokenCount(estimateTokens(storedTurns));
 	const btnNewChat = document.createElement("button");
 	btnNewChat.type = "button";
 	btnNewChat.className = "ai-subtab-action-btn";
 	btnNewChat.textContent = "새 대화";
 	btnNewChat.title = "현재 대화 히스토리를 비우고 새 세션을 시작합니다";
-	subtabBar.append(btnTabAgent, btnTabSettings, btnNewChat);
+	const updateTokenBadge = () => {
+		tokenBadge.textContent = formatTokenCount(estimateTokens(storedTurns));
+	};
+	subtabBar.append(btnTabAgent, btnTabSettings, tokenBadge, btnNewChat);
 	const agentPane = document.createElement("div");
 	agentPane.className = "ai-pane ai-agent-view";
 	const settings = createSettingsPane(context, { onConfigChange: () => syncQuickModelSelect() });
@@ -1587,14 +3202,39 @@ function buildAiAssistantView(context, container) {
 			assistantBubble.className = "ai-assistant-bubble";
 			const metaHeader = document.createElement("div");
 			metaHeader.className = "ai-completion-meta";
-			metaHeader.innerHTML = `<span>답변 완료 (${turn.elapsedSec}s)</span><span>${turn.providerName} / ${turn.model}</span>`;
+			const metaLeft = document.createElement("span");
+			metaLeft.textContent = `답변 완료 (${turn.elapsedSec}s)`;
+			const metaRight = document.createElement("div");
+			metaRight.className = "ai-meta-right";
+			const metaModel = document.createElement("span");
+			metaModel.textContent = `${turn.providerName} / ${turn.model}`;
+			const regenBtn = document.createElement("button");
+			regenBtn.type = "button";
+			regenBtn.className = "ai-regen-btn";
+			regenBtn.textContent = "↻ 재생성";
+			regenBtn.title = "현재 선택된 모델로 이 질문을 다시 생성합니다";
+			regenBtn.onclick = () => {
+				const idx = storedTurns.findIndex((t) => t.id === turn.id);
+				if (idx !== -1) {
+					storedTurns = storedTurns.slice(0, idx);
+					saveTurns();
+					updateTokenBadge();
+					renderStoredTurns();
+				}
+				sendMessage(turn.prompt);
+			};
+			metaRight.append(metaModel, regenBtn);
+			metaHeader.append(metaLeft, metaRight);
 			assistantBubble.append(metaHeader);
 			const replyBody = document.createElement("div");
 			replyBody.className = "ai-reply-body";
+			const turnAttachments = turn.attachedFiles || [];
 			renderAssistantContent(context, replyBody, turn.reply, {
 				reasoning: turn.reasoning,
-				onSmartApply: (code, isAuto) => executeSmartApply(context, code, isAuto),
-				onDiffReview: (code) => executeDiffReview(context, code)
+				toolLogs: turn.toolLogs,
+				attachedFiles: turnAttachments,
+				onSmartApply: (code, isAuto, meta) => executeSmartApply(context, code, isAuto, meta, turnAttachments),
+				onDiffReview: (code, meta) => executeDiffReview(context, code, meta, turnAttachments)
 			});
 			assistantBubble.append(replyBody);
 			turnGroup.append(userBubble, assistantBubble);
@@ -1602,16 +3242,178 @@ function buildAiAssistantView(context, container) {
 		}
 		chatHistory.scrollTop = chatHistory.scrollHeight;
 	}
+	let attachedFiles = (() => {
+		const saved = context.storage.get(STORAGE_ATTACHED_FILES, []);
+		return Array.isArray(saved) ? saved.filter((f) => f && typeof f.key === "string" && typeof f.name === "string") : [];
+	})();
+	const saveAttachments = () => {
+		context.storage.set(STORAGE_ATTACHED_FILES, attachedFiles);
+	};
+	const sentFileSnapshots = /* @__PURE__ */ new Map();
 	const clearConversation = () => {
 		abortActiveRequest("CLEAR");
 		storedTurns = [];
+		sentFileSnapshots.clear();
 		saveTurns();
+		updateTokenBadge();
+		renderAttachChips();
 		chatHistory.replaceChildren(emptyState);
 		context.ui.showToast("대화 내역이 초기화되었습니다.", "info");
 	};
 	btnNewChat.onclick = clearConversation;
 	const inputDock = document.createElement("div");
 	inputDock.className = "ai-input-dock";
+	const attachBar = document.createElement("div");
+	attachBar.className = "ai-attach-bar";
+	const attachAddWrap = document.createElement("div");
+	attachAddWrap.className = "ai-attach-add-wrap";
+	const attachAddBtn = document.createElement("button");
+	attachAddBtn.type = "button";
+	attachAddBtn.className = "ai-attach-add-btn";
+	attachAddBtn.textContent = "+ 파일 첨부";
+	attachAddBtn.title = "AI 요청에 첨부할 파일을 선택합니다 (같은 대화에서 변경 없는 파일은 중복 전송 생략)";
+	const attachMenu = document.createElement("div");
+	attachMenu.className = "ai-attach-menu";
+	attachMenu.hidden = true;
+	const chipsContainer = document.createElement("div");
+	chipsContainer.style.cssText = "display:contents;";
+	const makeFileKey = (path, name) => path ? path.replace(/\\/g, "/").toLowerCase() : `mem:${name.toLowerCase()}`;
+	const toggleAttachment = (item) => {
+		const idx = attachedFiles.findIndex((f) => f.key === item.key);
+		if (idx !== -1) attachedFiles.splice(idx, 1);
+		else attachedFiles.push(item);
+		saveAttachments();
+		renderAttachChips();
+	};
+	function renderAttachChips() {
+		chipsContainer.replaceChildren();
+		for (const item of attachedFiles) {
+			const isAlreadySent = sentFileSnapshots.has(item.key);
+			const chip = document.createElement("span");
+			chip.className = `ai-attach-chip${isAlreadySent ? " is-sent" : ""}`;
+			chip.title = isAlreadySent ? `${item.path || item.name}\n(이 대화에 이미 전송됨 — 파일이 수정될 때만 다시 전송)` : `${item.path || item.name}\n(다음 요청에 첨부됨)`;
+			const nameSpan = document.createElement("span");
+			nameSpan.className = "ai-attach-chip-name";
+			nameSpan.textContent = item.name;
+			chip.append(nameSpan);
+			if (isAlreadySent) {
+				const tag = document.createElement("span");
+				tag.className = "ai-attach-chip-tag";
+				tag.textContent = "전송됨";
+				chip.append(tag);
+			}
+			const removeBtn = document.createElement("button");
+			removeBtn.type = "button";
+			removeBtn.className = "ai-attach-chip-remove";
+			removeBtn.textContent = "×";
+			removeBtn.title = "첨부 제거";
+			removeBtn.onclick = (e) => {
+				e.stopPropagation();
+				attachedFiles = attachedFiles.filter((f) => f.key !== item.key);
+				saveAttachments();
+				renderAttachChips();
+			};
+			chip.append(removeBtn);
+			chipsContainer.append(chip);
+		}
+	}
+	async function openAttachMenu() {
+		attachMenu.replaceChildren();
+		attachMenu.hidden = false;
+		const candidates = [];
+		const seenKeys = /* @__PURE__ */ new Set();
+		const curFile = context.workspace.getCurrentFile();
+		if (curFile) {
+			const key = makeFileKey(curFile.path, curFile.name);
+			seenKeys.add(key);
+			candidates.push({
+				group: "현재 파일",
+				item: {
+					key,
+					name: curFile.name,
+					path: curFile.path
+				}
+			});
+		}
+		const openTabs = typeof context.workspace.getOpenTabs === "function" ? context.workspace.getOpenTabs() : [];
+		for (const tab of openTabs) {
+			if (tab.kind && tab.kind !== "text" && tab.kind !== "editor") continue;
+			const key = makeFileKey(tab.path, tab.title);
+			if (seenKeys.has(key)) continue;
+			seenKeys.add(key);
+			candidates.push({
+				group: "열린 탭",
+				item: {
+					key,
+					name: tab.title,
+					path: tab.path
+				}
+			});
+		}
+		if (typeof context.workspace.findFiles === "function") try {
+			const wsFiles = await context.workspace.findFiles("**/*.{ini,hlsl,fx,fxh,py,txt,json}", { maxResults: 20 });
+			for (const p of wsFiles) {
+				const norm = p.replace(/\\/g, "/");
+				const name = norm.split("/").pop() || norm;
+				const key = makeFileKey(norm, name);
+				if (seenKeys.has(key)) continue;
+				seenKeys.add(key);
+				candidates.push({
+					group: "워크스페이스 파일",
+					item: {
+						key,
+						name,
+						path: norm
+					}
+				});
+			}
+		} catch {}
+		if (candidates.length === 0) {
+			const empty = document.createElement("div");
+			empty.className = "ai-attach-menu-heading";
+			empty.textContent = "첨부할 수 있는 열린 파일이 없습니다.";
+			attachMenu.append(empty);
+			return;
+		}
+		let lastGroup = "";
+		for (const entry of candidates) {
+			if (entry.group !== lastGroup) {
+				lastGroup = entry.group;
+				const heading = document.createElement("div");
+				heading.className = "ai-attach-menu-heading";
+				heading.textContent = entry.group;
+				attachMenu.append(heading);
+			}
+			const isAttached = attachedFiles.some((f) => f.key === entry.item.key);
+			const btn = document.createElement("button");
+			btn.type = "button";
+			btn.className = "ai-attach-menu-item";
+			btn.title = entry.item.path || entry.item.name;
+			const nameEl = document.createElement("span");
+			nameEl.className = "ai-attach-menu-item-name";
+			nameEl.textContent = entry.item.name;
+			btn.append(nameEl);
+			if (isAttached) {
+				const check = document.createElement("span");
+				check.className = "ai-attach-menu-check";
+				check.textContent = "✓";
+				btn.append(check);
+			}
+			btn.onclick = (e) => {
+				e.stopPropagation();
+				toggleAttachment(entry.item);
+				openAttachMenu();
+			};
+			attachMenu.append(btn);
+		}
+	}
+	attachAddBtn.onclick = (e) => {
+		e.stopPropagation();
+		if (!attachMenu.hidden) attachMenu.hidden = true;
+		else openAttachMenu();
+	};
+	attachAddWrap.append(attachAddBtn, attachMenu);
+	attachBar.append(attachAddWrap, chipsContainer);
 	const dockTop = document.createElement("div");
 	dockTop.className = "ai-input-dock-top";
 	const dockOptions = document.createElement("div");
@@ -1620,31 +3422,20 @@ function buildAiAssistantView(context, container) {
 	contextSelectWrap.className = "ai-context-select-wrap";
 	const contextSelect = document.createElement("select");
 	contextSelect.className = "ai-context-select";
-	contextSelect.title = "AI에게 전달할 에디터 컨텍스트 범위를 선택합니다.";
-	for (const co of [
-		{
-			value: "smart",
-			label: "스마트"
-		},
-		{
-			value: "selection",
-			label: "선택 코드"
-		},
-		{
-			value: "full",
-			label: "전체 파일"
-		},
-		{
-			value: "none",
-			label: "코드 제외"
-		}
-	]) {
+	contextSelect.title = "첨부된 파일을 AI에게 전달하는 방식을 선택합니다.";
+	for (const co of [{
+		value: "smart",
+		label: "스마트"
+	}, {
+		value: "full",
+		label: "파일 원본"
+	}]) {
 		const opt = document.createElement("option");
 		opt.value = co.value;
 		opt.textContent = co.label;
 		contextSelect.append(opt);
 	}
-	contextSelect.value = context.storage.get("context_mode", "smart");
+	contextSelect.value = context.storage.get("context_mode", "smart") === "full" ? "full" : "smart";
 	contextSelect.onchange = () => context.storage.set("context_mode", contextSelect.value);
 	contextSelectWrap.append(contextSelect);
 	const quickModelSelect = document.createElement("select");
@@ -1806,12 +3597,39 @@ function buildAiAssistantView(context, container) {
 	};
 	sendBtn.onclick = () => sendMessage(dockTextarea.value);
 	dockMain.append(dockTextarea, sendBtn);
-	inputDock.append(dockTop, dockMain);
+	inputDock.append(attachBar, dockTop, dockMain);
 	agentPane.append(chatHistory, dockResizer, inputDock);
 	container.append(subtabBar, agentPane, settings.pane);
+	renderAttachChips();
 	renderStoredTurns();
+	updateTokenBadge();
+	activeExternalHandler = { prefillFromEditor: (promptText, attachCurrentFile = true) => {
+		btnTabAgent.classList.add("active");
+		btnTabSettings.classList.remove("active");
+		agentPane.hidden = false;
+		settings.pane.hidden = true;
+		if (attachCurrentFile) {
+			const curFile = context.workspace.getCurrentFile();
+			if (curFile) {
+				const key = makeFileKey(curFile.path, curFile.name);
+				if (!attachedFiles.some((f) => f.key === key)) {
+					attachedFiles.push({
+						key,
+						name: curFile.name,
+						path: curFile.path
+					});
+					saveAttachments();
+					renderAttachChips();
+				}
+			}
+		}
+		dockTextarea.value = promptText;
+		adjustTextareaHeight();
+		dockTextarea.focus();
+	} };
 	const onDocClick = (e) => {
 		if (!templateMenu.hidden && !templateWrap.contains(e.target)) templateMenu.hidden = true;
+		if (!attachMenu.hidden && !attachAddWrap.contains(e.target)) attachMenu.hidden = true;
 	};
 	document.addEventListener("click", onDocClick);
 	let activeAbortController = null;
@@ -1825,7 +3643,8 @@ function buildAiAssistantView(context, container) {
 		const recent = storedTurns.slice(-6);
 		const msgs = [];
 		for (const t of recent) {
-			const uText = t.prompt.length > MAX_HISTORY_CHARS_PER_MSG ? t.prompt.slice(0, MAX_HISTORY_CHARS_PER_MSG) + "\n...(생략)" : t.prompt;
+			const rawUserMsg = t.sentPayload || t.prompt;
+			const uText = rawUserMsg.length > MAX_HISTORY_CHARS_PER_MSG ? rawUserMsg.slice(0, MAX_HISTORY_CHARS_PER_MSG) + "\n...(생략)" : rawUserMsg;
 			const aText = t.reply.length > MAX_HISTORY_CHARS_PER_MSG ? t.reply.slice(0, MAX_HISTORY_CHARS_PER_MSG) + "\n...(생략)" : t.reply;
 			msgs.push({
 				role: "user",
@@ -1850,7 +3669,7 @@ function buildAiAssistantView(context, container) {
 			dockTextarea.style.height = "38px";
 			dockTextarea.style.overflowY = "hidden";
 		} else dockTextarea.style.overflowY = "hidden";
-		const ctxResult = buildPromptContext(context, trimmedPrompt, contextSelect.value || "smart");
+		const ctxResult = await buildAttachmentsContext(context, trimmedPrompt, contextSelect.value === "full" ? "full" : "smart", attachedFiles, sentFileSnapshots);
 		const promptWithContext = ctxResult.promptText;
 		const historyMessages = buildHistoryMessages();
 		const historyInfo = historyMessages.length > 0 ? ` + 이전 대화 ${historyMessages.length / 2}턴` : "";
@@ -1913,7 +3732,16 @@ function buildAiAssistantView(context, container) {
 				model,
 				userPromptWithContext: promptWithContext,
 				history: historyMessages,
+				attachedFiles,
+				enableTools: true,
 				signal: abortController.signal,
+				onToolActivity: (phase, toolName, detail) => {
+					resetIdleTimer();
+					if (phase === "start") {
+						status.setStatusTitle(`도구 실행 중 (${toolName})...`);
+						status.updateStep(2, "active", `도구 호출: ${toolName}`, detail.slice(0, 120));
+					} else status.updateStep(2, "active", `도구 완료: ${toolName}`, detail.slice(0, 140));
+				},
 				onDelta: (accContent, accReasoning) => {
 					resetIdleTimer();
 					latestContent = accContent;
@@ -1949,22 +3777,52 @@ function buildAiAssistantView(context, container) {
 			const totalSec = status.stopTimer();
 			status.remove();
 			streamingBody.hidden = false;
+			const turnId = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 			const metaHeader = document.createElement("div");
 			metaHeader.className = "ai-completion-meta";
-			metaHeader.innerHTML = `<span>답변 완료 (${totalSec}s)</span><span>${providerName} / ${model}</span>`;
+			const metaLeft = document.createElement("span");
+			metaLeft.textContent = `답변 완료 (${totalSec}s)`;
+			const metaRight = document.createElement("div");
+			metaRight.className = "ai-meta-right";
+			const metaModel = document.createElement("span");
+			metaModel.textContent = `${providerName} / ${model}`;
+			const regenBtn = document.createElement("button");
+			regenBtn.type = "button";
+			regenBtn.className = "ai-regen-btn";
+			regenBtn.textContent = "↻ 재생성";
+			regenBtn.title = "현재 선택된 모델로 이 질문을 다시 생성합니다";
+			regenBtn.onclick = () => {
+				const idx = storedTurns.findIndex((t) => t.id === turnId);
+				if (idx !== -1) {
+					storedTurns = storedTurns.slice(0, idx);
+					saveTurns();
+					updateTokenBadge();
+					renderStoredTurns();
+				}
+				sendMessage(trimmedPrompt);
+			};
+			metaRight.append(metaModel, regenBtn);
+			metaHeader.append(metaLeft, metaRight);
 			assistantBubble.insertBefore(metaHeader, streamingBody);
+			const turnAttachments = attachedFiles.map((f) => ({ ...f }));
 			renderAssistantContent(context, streamingBody, response.content, {
 				reasoning: response.reasoning,
+				toolLogs: response.toolLogs,
 				isStreaming: false,
-				onSmartApply: (code, isAuto) => executeSmartApply(context, code, isAuto),
-				onDiffReview: (code) => executeDiffReview(context, code)
+				attachedFiles: turnAttachments,
+				onSmartApply: (code, isAuto, meta) => executeSmartApply(context, code, isAuto, meta, turnAttachments),
+				onDiffReview: (code, meta) => executeDiffReview(context, code, meta, turnAttachments)
 			});
+			for (const [k, snap] of ctxResult.updatedSnapshots.entries()) sentFileSnapshots.set(k, snap);
+			renderAttachChips();
 			const storedPayload = promptWithContext.length > MAX_STORED_PAYLOAD_CHARS ? promptWithContext.slice(0, MAX_STORED_PAYLOAD_CHARS) + "\n...(저장 용량 제한으로 일부 생략됨)" : promptWithContext;
 			storedTurns.push({
-				id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+				id: turnId,
 				prompt: trimmedPrompt,
 				sentPayload: storedPayload,
 				contextDetail: contextDetailText,
+				attachedFiles: turnAttachments,
+				toolLogs: response.toolLogs,
 				reply: response.content,
 				reasoning: response.reasoning || void 0,
 				providerName,
@@ -1973,12 +3831,12 @@ function buildAiAssistantView(context, container) {
 				timestamp: Date.now()
 			});
 			saveTurns();
+			updateTokenBadge();
 			if (isAutoReview) {
-				const codeBlocks = [];
-				const regex = /```(?:[a-zA-Z0-9_-]+)?([\s\S]*?)```/g;
-				let m;
-				while ((m = regex.exec(response.content)) !== null) if (m[1].trim()) codeBlocks.push(m[1].trim());
-				if (codeBlocks.length > 0) executeDiffReview(context, codeBlocks.join("\n\n")).catch(() => {});
+				const blocks = extractCodeBlocks(response.content);
+				if (blocks.length > 0) (async () => {
+					for (const block of blocks) await executeDiffReview(context, block.code, block.meta, turnAttachments);
+				})().catch(() => {});
 			}
 		} catch (err) {
 			if (pendingStreamTimer) {
@@ -2045,6 +3903,7 @@ function buildAiAssistantView(context, container) {
 		}
 	}
 	return () => {
+		activeExternalHandler = null;
 		if (activeAbortController) activeAbortController.abort("UNMOUNT");
 		window.removeEventListener("mousemove", onResizerMouseMove);
 		window.removeEventListener("mouseup", onResizerMouseUp);
@@ -2053,17 +3912,20 @@ function buildAiAssistantView(context, container) {
 }
 //#endregion
 //#region default-plugins/ai-assistant/index.ts
+function ensureAiSidebarOpen() {
+	if (typeof document === "undefined") return;
+	const tabBtn = document.getElementById("act-ai-assistant");
+	if (tabBtn && !tabBtn.classList.contains("active")) tabBtn.click();
+}
+function buildSelectionPrompt(context, instruction) {
+	const selected = (context.editor.getSelectedText?.() || "").trim();
+	const fileName = context.workspace.getCurrentFile()?.name || "현재 파일";
+	if (selected) return `${instruction}\n\n[${fileName} 선택 코드]\n\`\`\`\n${selected}\n\`\`\``;
+	return `${fileName} ${context.editor.getCursor().lineNumber}번 줄 주변 코드를 기준으로 ${instruction}`;
+}
 /**
-* AI 모딩 어시스턴트 플러그인
-* OpenAI 또는 Google Gemini, 로컬 Ollama 호환 API를 연동하여 INI 분석, 섹션 생성 및 질의응답을 수행합니다.
-*
-* 모듈 구성:
-* - index.ts: 플러그인 생명주기 및 사이드바 뷰 등록 진입점
-* - ui.ts: 대화창, 설정 탭, 스마트 적용 및 인터랙션 UI
-* - api.ts: OpenAI / Gemini / Ollama API 요청 및 에러 재시도 로직
-* - context-builder.ts: INI 문서 분석 및 스마트 컨텍스트 프롬프트 빌더
-* - markdown.ts: 마크다운 파서 및 코드 블록 하이라이트 렌더러
-* - icon.ts: 플러그인 전용 SVG 아이콘
+* AI 모딩 에이전트 플러그인
+* - 실시간 SSE 스트리밍, Tool Calling 자율 탐색, 멀티턴 대화, 인라인 Diff 리뷰, 에디터 우클릭 연동
 */
 var plugin = {
 	activate(context) {
@@ -2075,6 +3937,28 @@ var plugin = {
 				return buildAiAssistantView(context, container);
 			}
 		});
+		if (typeof context.editor.registerContextMenuAction === "function") {
+			context.editor.registerContextMenuAction({
+				id: "ask-explain",
+				label: "AI 에이전트: 선택 코드 설명 요청",
+				contextMenuGroupId: "navigation",
+				contextMenuOrder: 90,
+				onClick: () => {
+					ensureAiSidebarOpen();
+					dispatchAiEditorAction(buildSelectionPrompt(context, "이 코드의 동작과 역할을 한국어로 알기 쉽게 설명해 줘."), true);
+				}
+			});
+			context.editor.registerContextMenuAction({
+				id: "ask-improve",
+				label: "AI 에이전트: 선택 코드 수정/개선 요청",
+				contextMenuGroupId: "navigation",
+				contextMenuOrder: 91,
+				onClick: () => {
+					ensureAiSidebarOpen();
+					dispatchAiEditorAction(buildSelectionPrompt(context, "이 코드에 문제가 있거나 개선할 점이 있다면 수정안을 제안해 줘."), true);
+				}
+			});
+		}
 	},
 	deactivate() {}
 };
