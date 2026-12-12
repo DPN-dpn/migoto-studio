@@ -186,8 +186,11 @@ var SYSTEM_PROMPT = `당신은 3DMigoto 및 XXMI(ZZMI, SRMI, GIMI, WWMI 등) .in
    - SRMI: $\\SRMI\\vertex_count, Resource\\SRMI\\PositionBuffer, Resource\\SRMI\\BlendBuffer 등은 정상 구문입니다.
 
 [도구 사용 원칙 (Agent Tool Calling)]
-- 사용자가 파일을 따로 첨부하지 않았더라도 열려 있는 모드 폴더(워크스페이스)에서 정보를 찾아 작업할 수 있습니다. list_workspace_files, search_workspace, list_ini_sections, read_ini_section, read_file_lines 도구를 적극 호출해 실제 파일과 섹션 원문을 확인한 뒤 답변하십시오.
+- 사용자가 파일을 따로 첨부하지 않았더라도 열려 있는 모드 폴더(워크스페이스)에서 정보를 찾아 작업할 수 있습니다. list_workspace_files, search_workspace, list_ini_sections, read_ini_section, read_file_lines, get_mod_slots, get_ini_symbols 도구를 적극 호출해 실제 파일·섹션·파츠 슬롯 원문을 확인한 뒤 답변하십시오.
 - 이미 프롬프트에 원문이 포함된 경우에는 불필요하게 같은 내용을 다시 읽지 말고 바로 답변하십시오.
+
+[멀티모달(이미지/스크린샷) 모딩 진단 원칙]
+- 사용자가 인게임 스크린샷, 텍스처, 또는 참고 레퍼런스 이미지를 첨부한 경우, 3DMigoto/XXMI 렌더링 파이프라인 관점(알파 블렌딩/클리핑, 백페이스 컬링, 노멀맵/탄젠트, 텍스처 슬롯 불일치, 그림자/외곽선 아티팩트, HLSL 셰이더 표현 등)에서 시각적 원인을 정확히 진단하고 필요한 INI/HLSL 파일을 도구로 조회해 <migoto-edit> 수정안을 제시하십시오.
 
 [응답 형식 및 작업 프로토콜 (필수 준수)]
 당신의 응답은 (1) 사용자에게 설명하는 한국어 코멘트와 (2) 에디터가 실행할 구조화된 편집 블록으로 구성됩니다.
@@ -218,6 +221,18 @@ var SYSTEM_PROMPT = `당신은 3DMigoto 및 XXMI(ZZMI, SRMI, GIMI, WWMI 등) .in
      </migoto-edit>
 3. <migoto-edit> 태그 안에는 마크다운 백틱(\`\`\`)을 넣지 말고 순수 코드(또는 patch의 경우 SEARCH/REPLACE 블록)만 작성하십시오.
 4. 코드 수정이 필요 없는 단순 질의응답이나 개념 설명일 때는 <migoto-edit> 태그 없이 코멘트만 작성하십시오.`;
+function buildUserMessageContent(text, images) {
+	if (!images || images.length === 0) return text;
+	const parts = [{
+		type: "text",
+		text
+	}];
+	for (const img of images) if (img?.dataUrl) parts.push({
+		type: "image_url",
+		image_url: { url: img.dataUrl }
+	});
+	return parts;
+}
 function splitThinkingContent(rawText) {
 	const thinkBlocks = [];
 	let cleaned = rawText.replace(/<think>([\s\S]*?)<\/think>/gi, (_m, inner) => {
@@ -444,7 +459,8 @@ async function callSingleChatTurn(params) {
 	};
 }
 async function callAiChatApi(options) {
-	const { context, apiUrl, apiKey, model, userPromptWithContext, history = [], attachedFiles = [], enableTools = true, signal, onDelta, onToolActivity, onRetryStep, onRetryWaitDone } = options;
+	const { context, apiUrl, apiKey, model, userPromptWithContext, images = [], history = [], attachedFiles = [], enableTools = true, signal, onDelta, onToolActivity, onRetryStep, onRetryWaitDone } = options;
+	const userContent = buildUserMessageContent(userPromptWithContext, images);
 	const messages = [
 		{
 			role: "system",
@@ -453,14 +469,14 @@ async function callAiChatApi(options) {
 		...history,
 		{
 			role: "user",
-			content: userPromptWithContext
+			content: userContent
 		}
 	];
 	const MAX_TOOL_ROUNDS = 6;
 	const toolLogs = [];
 	let toolsEnabled = enableTools;
 	const reasoningParts = [];
-	context.logger?.info(`AI 에이전트 요청 전송: 모델=${model}, 히스토리=${history.length}개, 도구=${toolsEnabled ? "ON" : "OFF"}`);
+	context.logger?.info(`AI 에이전트 요청 전송: 모델=${model}, 히스토리=${history.length}개, 이미지=${images.length}장, 도구=${toolsEnabled ? "ON" : "OFF"}`);
 	for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
 		let turnRes;
 		try {
@@ -543,4 +559,4 @@ async function callAiChatApi(options) {
 	};
 }
 //#endregion
-export { AVAILABLE_MODELS, PROVIDER_PRESETS, SYSTEM_PROMPT, callAiChatApi, delayWithAbort, detectProviderPreset, fetchAvailableModels, getProviderDisplayName, splitThinkingContent };
+export { AVAILABLE_MODELS, PROVIDER_PRESETS, SYSTEM_PROMPT, buildUserMessageContent, callAiChatApi, delayWithAbort, detectProviderPreset, fetchAvailableModels, getProviderDisplayName, splitThinkingContent };

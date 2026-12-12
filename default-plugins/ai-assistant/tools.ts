@@ -129,6 +129,37 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'get_mod_slots',
+      description:
+        '현재 열린 모드의 파츠(Body, Head, Dress 등), 각 파츠에 연결된 텍스처 슬롯(ps-t0, ps-t1, ZZMI SlotFix 등), 그리고 폴더에서 감지된 DDS 텍스처 파일 목록을 조회합니다.',
+      parameters: {
+        type: 'object',
+        properties: {},
+        required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_ini_symbols',
+      description:
+        '지정한 INI 파일(생략 시 현재 활성 파일)에 선언된 모든 전역/지역 변수($var), Resource 섹션, CommandList 섹션 목록을 요약 반환합니다.',
+      parameters: {
+        type: 'object',
+        properties: {
+          file: {
+            type: 'string',
+            description: '대상 INI 파일명 또는 경로 (생략하면 현재 활성 파일)',
+          },
+        },
+        required: [],
+      },
+    },
+  },
 ];
 
 async function resolveAndReadFile(
@@ -419,6 +450,83 @@ export async function executeAgentTool(
         log: { toolName, argsSummary: query, resultSummary: '검색 오류', ok: false },
       };
     }
+  }
+
+  if (toolName === 'get_mod_slots') {
+    if (!context.slots || typeof context.slots.getSlots !== 'function') {
+      return {
+        content: '현재 환경에서는 모드 슬롯 정보를 조회할 수 없습니다.',
+        log: { toolName, argsSummary: 'slots', resultSummary: '슬롯 API 미지원', ok: false },
+      };
+    }
+    try {
+      let slots = context.slots.getSlots();
+      if ((!slots || slots.length === 0) && typeof context.slots.refreshSlots === 'function') {
+        slots = await context.slots.refreshSlots();
+      }
+      const textures =
+        typeof context.slots.getDetectedTextureFiles === 'function'
+          ? context.slots.getDetectedTextureFiles()
+          : [];
+      const lines: string[] = [];
+      lines.push(`[모드 파츠 및 텍스처 슬롯 분석 — 파츠 ${slots.length}개, 감지된 텍스처 ${textures.length}개]`);
+      for (const s of slots) {
+        const texList = (s.textureSlots || [])
+          .map((t) => `${t.slotId || t.slotType}=${t.textureFile || t.resourceRef || '?'}`)
+          .join(', ');
+        const extra = [s.hash ? `hash=${s.hash}` : '', s.drawIndexed ? `drawindexed=${s.drawIndexed}` : '']
+          .filter(Boolean)
+          .join(', ');
+        lines.push(
+          `- 파츠 "${s.partName || s.part}" [${s.sectionName || ''}]${extra ? ` (${extra})` : ''}${texList ? `: ${texList}` : ''}`,
+        );
+      }
+      if (textures.length > 0) {
+        lines.push(`- 감지된 텍스처 파일 (최대 30개): ${textures.slice(0, 30).join(', ')}`);
+      }
+      return {
+        content: lines.join('\n'),
+        log: {
+          toolName,
+          argsSummary: '모드 슬롯',
+          resultSummary: `파츠 ${slots.length}개, 텍스처 ${textures.length}개 조회`,
+          ok: true,
+        },
+      };
+    } catch (err: any) {
+      return {
+        content: `슬롯 조회 실패: ${err?.message || err}`,
+        log: { toolName, argsSummary: '모드 슬롯', resultSummary: '조회 오류', ok: false },
+      };
+    }
+  }
+
+  if (toolName === 'get_ini_symbols') {
+    const fileArg = typeof args.file === 'string' ? args.file : undefined;
+    const loaded = await resolveAndReadFile(context, fileArg, attachedFiles, true);
+    if (!loaded) {
+      return {
+        content: `파일을 찾을 수 없습니다: ${fileArg || '(현재 파일)'}`,
+        log: { toolName, argsSummary: fileArg || '현재 파일', resultSummary: '파일 없음', ok: false },
+      };
+    }
+    const syms = context.ini.extractSymbols(loaded.text);
+    const varList = Object.entries(syms.variables || {}).map(([k, v]) => `$${k}${v ? ` (${v})` : ''}`);
+    const content = [
+      `[${loaded.name} 심볼 요약]`,
+      `- 변수 (${varList.length}개): ${varList.slice(0, 40).join(', ') || '없음'}`,
+      `- CommandList (${syms.commandLists.length}개): ${syms.commandLists.slice(0, 40).join(', ') || '없음'}`,
+      `- Resource (${syms.resources.length}개): ${syms.resources.slice(0, 40).join(', ') || '없음'}`,
+    ].join('\n');
+    return {
+      content,
+      log: {
+        toolName,
+        argsSummary: loaded.name,
+        resultSummary: `변수 ${varList.length}, CL ${syms.commandLists.length}, Res ${syms.resources.length}`,
+        ok: true,
+      },
+    };
   }
 
   return {

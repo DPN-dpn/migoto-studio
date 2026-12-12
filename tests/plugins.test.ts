@@ -5,7 +5,7 @@ import { decodeDDS } from '../default-plugins/texture-library/dds-decoder.ts';
 import pythonRunnerPlugin from '../default-plugins/python-runner/index.ts';
 import textureLibraryPlugin from '../default-plugins/texture-library/index.ts';
 import aiAssistantPlugin from '../default-plugins/ai-assistant/index.ts';
-import { splitThinkingContent, detectProviderPreset } from '../default-plugins/ai-assistant/api.ts';
+import { splitThinkingContent, detectProviderPreset, buildUserMessageContent } from '../default-plugins/ai-assistant/api.ts';
 import { buildPromptContext, buildAttachmentsContext, type SentFileSnapshot } from '../default-plugins/ai-assistant/context-builder.ts';
 import {
   parseCodeBlockMeta,
@@ -2868,6 +2868,56 @@ test('AI assistant includes deduplicated workspace map when no files are attache
     assert.equal(segs[1].action.file, 'Shaders/NewSheer.hlsl');
   }
   assert.equal(extractCodeBlocks(createResp).length, 0, 'mode="create" should require explicit user click');
+});
+
+test('AI assistant supports multimodal image payload and modding tools (get_mod_slots, get_ini_symbols)', async () => {
+  const payload = buildUserMessageContent('이 스크린샷처럼 반투명하게', [
+    { id: '1', name: 'ref.png', dataUrl: 'data:image/png;base64,AAAA', width: 800, height: 600 },
+  ]);
+  assert.equal(Array.isArray(payload), true);
+  if (Array.isArray(payload)) {
+    assert.equal(payload.length, 2);
+    assert.equal(payload[0].type, 'text');
+    assert.equal(payload[1].type, 'image_url');
+  }
+
+  const iniText = '[Constants]\nglobal $alpha = 1\n[CommandListSwap]\nrun = CommandListSkinTexture\n[ResourceTex]\nfilename = tex.dds\n';
+  const mockCtx: any = {
+    workspace: {
+      getCurrentFile: () => ({ name: 'mod.ini', path: '/mod/mod.ini', location: 'disk' }),
+    },
+    editor: { getText: () => iniText },
+    ini: {
+      extractSymbols: () => ({
+        variables: { alpha: '1' },
+        commandLists: ['CommandListSwap'],
+        resources: ['ResourceTex'],
+        sections: ['Constants', 'CommandListSwap', 'ResourceTex'],
+      }),
+    },
+    slots: {
+      getSlots: () => [
+        {
+          part: 'Body',
+          partName: 'Body',
+          sectionName: 'TextureOverrideBody',
+          filePath: '/mod/mod.ini',
+          hash: '12345678',
+          textureSlots: [{ slotId: 'ps-t0', slotType: 'diffuse', textureFile: 'BodyDiffuse.dds' }],
+        },
+      ],
+      getDetectedTextureFiles: () => ['BodyDiffuse.dds', 'BodyLightMap.dds'],
+    },
+  };
+
+  const slotRes = await executeAgentTool(mockCtx, 'get_mod_slots', '{}', []);
+  assert.equal(slotRes.log.ok, true);
+  assert.equal(slotRes.content.includes('BodyDiffuse.dds'), true);
+
+  const symRes = await executeAgentTool(mockCtx, 'get_ini_symbols', '{}', []);
+  assert.equal(symRes.log.ok, true);
+  assert.equal(symRes.content.includes('$alpha'), true);
+  assert.equal(symRes.content.includes('CommandListSwap'), true);
 });
 
 

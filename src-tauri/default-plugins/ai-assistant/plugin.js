@@ -4,28 +4,28 @@ var iconSvg = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" strok
 //#region default-plugins/ai-assistant/context-builder.ts
 var AI_TEMPLATES = [
 	{
-		label: "[분석] 문법 및 오류 분석",
-		text: "첨부된 INI 파일의 문법적 오류나 권장되지 않는 작성 방식을 3DMigoto/XXMI(ZZMI·SRMI·help.ini 포함) 규격 기준으로 검사하고 개선안을 제시해 줘."
+		label: "[모딩] 인게임 오류 진단 (스크린샷 기반)",
+		text: "첨부한 스크린샷과 현재 모드 폴더의 INI/HLSL 파일을 분석해 렌더링 이상(투명도/노멀/슬롯/컬링 등)의 원인을 진단하고 수정안을 제안해 줘."
+	},
+	{
+		label: "[모딩] 파츠별 토글 키 세트 자동 구성",
+		text: "현재 모드의 파츠 및 슬롯 구조를 파악한 뒤, 파츠별로 켜고 끌 수 있는 [Constants], [KeyToggle], [TextureOverride] 섹션 세트를 구성해 줘."
+	},
+	{
+		label: "[모딩] 반투명 / TTL / CustomShader 적용",
+		text: "현재 모드에서 반투명(CustomShader 또는 ZZMI TTL)을 적용할 대상 섹션을 찾아 알파 블렌딩 및 셰이더 연동 수정안을 만들어 줘."
+	},
+	{
+		label: "[분석] INI 문법·네임스페이스·슬롯 종합 점검",
+		text: "현재 모드 INI 파일의 문법 오류, 미선언 변수, 네임스페이스, 텍스처 슬롯 구성을 3DMigoto/XXMI(ZZMI·SRMI·help.ini 포함) 규격 기준으로 점검해 줘."
 	},
 	{
 		label: "[수정] 첨부 코드 개선/설명",
 		text: "첨부된 코드의 동작을 설명하고, 버그나 개선할 점이 있다면 수정된 코드를 제안해 줘."
 	},
 	{
-		label: "[생성] 토글 키 섹션 생성",
-		text: "F1 키를 누르면 텍스처를 켜고 끄는 완전한 [KeyToggle] 및 관련 [Constants], [TextureOverride] 섹션을 만들어 줘."
-	},
-	{
 		label: "[주석] 섹션 한글 상세 주석",
-		text: "첨부된 파일의 각 섹션 위에 어떤 역할을 하는지 한국어로 상세한 주석을 달아줘."
-	},
-	{
-		label: "[생성] 텍스처 오버라이드 기본형",
-		text: "해시 값을 기반으로 텍스처를 교체하는 표준 [TextureOverride] 섹션 템플릿을 작성해 줘."
-	},
-	{
-		label: "[생성] 상수 및 커맨드리스트 생성",
-		text: "조건 분기 및 변수 제어를 위한 [Constants] 및 [CommandList] 섹션 예제를 만들어 줘."
+		text: "현재 INI 파일의 각 섹션 위에 어떤 역할을 하는지 한국어로 상세한 주석을 달아줘."
 	},
 	{ label: "---" },
 	{
@@ -479,6 +479,33 @@ var AGENT_TOOLS = [
 				required: ["query"]
 			}
 		}
+	},
+	{
+		type: "function",
+		function: {
+			name: "get_mod_slots",
+			description: "현재 열린 모드의 파츠(Body, Head, Dress 등), 각 파츠에 연결된 텍스처 슬롯(ps-t0, ps-t1, ZZMI SlotFix 등), 그리고 폴더에서 감지된 DDS 텍스처 파일 목록을 조회합니다.",
+			parameters: {
+				type: "object",
+				properties: {},
+				required: []
+			}
+		}
+	},
+	{
+		type: "function",
+		function: {
+			name: "get_ini_symbols",
+			description: "지정한 INI 파일(생략 시 현재 활성 파일)에 선언된 모든 전역/지역 변수($var), Resource 섹션, CommandList 섹션 목록을 요약 반환합니다.",
+			parameters: {
+				type: "object",
+				properties: { file: {
+					type: "string",
+					description: "대상 INI 파일명 또는 경로 (생략하면 현재 활성 파일)"
+				} },
+				required: []
+			}
+		}
 	}
 ];
 async function resolveAndReadFile(context, requestedFile, attachedFiles, preferIni = false) {
@@ -774,6 +801,78 @@ async function executeAgentTool(context, toolName, rawArgs, attachedFiles) {
 			};
 		}
 	}
+	if (toolName === "get_mod_slots") {
+		if (!context.slots || typeof context.slots.getSlots !== "function") return {
+			content: "현재 환경에서는 모드 슬롯 정보를 조회할 수 없습니다.",
+			log: {
+				toolName,
+				argsSummary: "slots",
+				resultSummary: "슬롯 API 미지원",
+				ok: false
+			}
+		};
+		try {
+			let slots = context.slots.getSlots();
+			if ((!slots || slots.length === 0) && typeof context.slots.refreshSlots === "function") slots = await context.slots.refreshSlots();
+			const textures = typeof context.slots.getDetectedTextureFiles === "function" ? context.slots.getDetectedTextureFiles() : [];
+			const lines = [];
+			lines.push(`[모드 파츠 및 텍스처 슬롯 분석 — 파츠 ${slots.length}개, 감지된 텍스처 ${textures.length}개]`);
+			for (const s of slots) {
+				const texList = (s.textureSlots || []).map((t) => `${t.slotId || t.slotType}=${t.textureFile || t.resourceRef || "?"}`).join(", ");
+				const extra = [s.hash ? `hash=${s.hash}` : "", s.drawIndexed ? `drawindexed=${s.drawIndexed}` : ""].filter(Boolean).join(", ");
+				lines.push(`- 파츠 "${s.partName || s.part}" [${s.sectionName || ""}]${extra ? ` (${extra})` : ""}${texList ? `: ${texList}` : ""}`);
+			}
+			if (textures.length > 0) lines.push(`- 감지된 텍스처 파일 (최대 30개): ${textures.slice(0, 30).join(", ")}`);
+			return {
+				content: lines.join("\n"),
+				log: {
+					toolName,
+					argsSummary: "모드 슬롯",
+					resultSummary: `파츠 ${slots.length}개, 텍스처 ${textures.length}개 조회`,
+					ok: true
+				}
+			};
+		} catch (err) {
+			return {
+				content: `슬롯 조회 실패: ${err?.message || err}`,
+				log: {
+					toolName,
+					argsSummary: "모드 슬롯",
+					resultSummary: "조회 오류",
+					ok: false
+				}
+			};
+		}
+	}
+	if (toolName === "get_ini_symbols") {
+		const fileArg = typeof args.file === "string" ? args.file : void 0;
+		const loaded = await resolveAndReadFile(context, fileArg, attachedFiles, true);
+		if (!loaded) return {
+			content: `파일을 찾을 수 없습니다: ${fileArg || "(현재 파일)"}`,
+			log: {
+				toolName,
+				argsSummary: fileArg || "현재 파일",
+				resultSummary: "파일 없음",
+				ok: false
+			}
+		};
+		const syms = context.ini.extractSymbols(loaded.text);
+		const varList = Object.entries(syms.variables || {}).map(([k, v]) => `$${k}${v ? ` (${v})` : ""}`);
+		return {
+			content: [
+				`[${loaded.name} 심볼 요약]`,
+				`- 변수 (${varList.length}개): ${varList.slice(0, 40).join(", ") || "없음"}`,
+				`- CommandList (${syms.commandLists.length}개): ${syms.commandLists.slice(0, 40).join(", ") || "없음"}`,
+				`- Resource (${syms.resources.length}개): ${syms.resources.slice(0, 40).join(", ") || "없음"}`
+			].join("\n"),
+			log: {
+				toolName,
+				argsSummary: loaded.name,
+				resultSummary: `변수 ${varList.length}, CL ${syms.commandLists.length}, Res ${syms.resources.length}`,
+				ok: true
+			}
+		};
+	}
 	return {
 		content: `알 수 없는 도구입니다: ${toolName}`,
 		log: {
@@ -972,8 +1071,11 @@ var SYSTEM_PROMPT = `당신은 3DMigoto 및 XXMI(ZZMI, SRMI, GIMI, WWMI 등) .in
    - SRMI: $\\SRMI\\vertex_count, Resource\\SRMI\\PositionBuffer, Resource\\SRMI\\BlendBuffer 등은 정상 구문입니다.
 
 [도구 사용 원칙 (Agent Tool Calling)]
-- 사용자가 파일을 따로 첨부하지 않았더라도 열려 있는 모드 폴더(워크스페이스)에서 정보를 찾아 작업할 수 있습니다. list_workspace_files, search_workspace, list_ini_sections, read_ini_section, read_file_lines 도구를 적극 호출해 실제 파일과 섹션 원문을 확인한 뒤 답변하십시오.
+- 사용자가 파일을 따로 첨부하지 않았더라도 열려 있는 모드 폴더(워크스페이스)에서 정보를 찾아 작업할 수 있습니다. list_workspace_files, search_workspace, list_ini_sections, read_ini_section, read_file_lines, get_mod_slots, get_ini_symbols 도구를 적극 호출해 실제 파일·섹션·파츠 슬롯 원문을 확인한 뒤 답변하십시오.
 - 이미 프롬프트에 원문이 포함된 경우에는 불필요하게 같은 내용을 다시 읽지 말고 바로 답변하십시오.
+
+[멀티모달(이미지/스크린샷) 모딩 진단 원칙]
+- 사용자가 인게임 스크린샷, 텍스처, 또는 참고 레퍼런스 이미지를 첨부한 경우, 3DMigoto/XXMI 렌더링 파이프라인 관점(알파 블렌딩/클리핑, 백페이스 컬링, 노멀맵/탄젠트, 텍스처 슬롯 불일치, 그림자/외곽선 아티팩트, HLSL 셰이더 표현 등)에서 시각적 원인을 정확히 진단하고 필요한 INI/HLSL 파일을 도구로 조회해 <migoto-edit> 수정안을 제시하십시오.
 
 [응답 형식 및 작업 프로토콜 (필수 준수)]
 당신의 응답은 (1) 사용자에게 설명하는 한국어 코멘트와 (2) 에디터가 실행할 구조화된 편집 블록으로 구성됩니다.
@@ -1004,6 +1106,18 @@ var SYSTEM_PROMPT = `당신은 3DMigoto 및 XXMI(ZZMI, SRMI, GIMI, WWMI 등) .in
      </migoto-edit>
 3. <migoto-edit> 태그 안에는 마크다운 백틱(\`\`\`)을 넣지 말고 순수 코드(또는 patch의 경우 SEARCH/REPLACE 블록)만 작성하십시오.
 4. 코드 수정이 필요 없는 단순 질의응답이나 개념 설명일 때는 <migoto-edit> 태그 없이 코멘트만 작성하십시오.`;
+function buildUserMessageContent(text, images) {
+	if (!images || images.length === 0) return text;
+	const parts = [{
+		type: "text",
+		text
+	}];
+	for (const img of images) if (img?.dataUrl) parts.push({
+		type: "image_url",
+		image_url: { url: img.dataUrl }
+	});
+	return parts;
+}
 function splitThinkingContent(rawText) {
 	const thinkBlocks = [];
 	let cleaned = rawText.replace(/<think>([\s\S]*?)<\/think>/gi, (_m, inner) => {
@@ -1230,7 +1344,8 @@ async function callSingleChatTurn(params) {
 	};
 }
 async function callAiChatApi(options) {
-	const { context, apiUrl, apiKey, model, userPromptWithContext, history = [], attachedFiles = [], enableTools = true, signal, onDelta, onToolActivity, onRetryStep, onRetryWaitDone } = options;
+	const { context, apiUrl, apiKey, model, userPromptWithContext, images = [], history = [], attachedFiles = [], enableTools = true, signal, onDelta, onToolActivity, onRetryStep, onRetryWaitDone } = options;
+	const userContent = buildUserMessageContent(userPromptWithContext, images);
 	const messages = [
 		{
 			role: "system",
@@ -1239,14 +1354,14 @@ async function callAiChatApi(options) {
 		...history,
 		{
 			role: "user",
-			content: userPromptWithContext
+			content: userContent
 		}
 	];
 	const MAX_TOOL_ROUNDS = 6;
 	const toolLogs = [];
 	let toolsEnabled = enableTools;
 	const reasoningParts = [];
-	context.logger?.info(`AI 에이전트 요청 전송: 모델=${model}, 히스토리=${history.length}개, 도구=${toolsEnabled ? "ON" : "OFF"}`);
+	context.logger?.info(`AI 에이전트 요청 전송: 모델=${model}, 히스토리=${history.length}개, 이미지=${images.length}장, 도구=${toolsEnabled ? "ON" : "OFF"}`);
 	for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
 		let turnRes;
 		try {
@@ -2598,6 +2713,89 @@ function formatTokenCount(tokens) {
 	if (tokens >= 1e3) return `~${(tokens / 1e3).toFixed(1)}k tok`;
 	return `~${tokens} tok`;
 }
+var MAX_ATTACHED_IMAGES = 4;
+var MAX_IMAGE_DIM = 1600;
+/**
+* 이미지 File/Blob을 최대 1600px로 자동 리사이즈·압축하여 data URL로 변환합니다.
+*/
+async function compressImageFile(file, fallbackName = "clipboard.png") {
+	const name = file.name || fallbackName;
+	const rawDataUrl = await new Promise((resolve, reject) => {
+		const reader = new FileReader();
+		reader.onload = () => resolve(String(reader.result || ""));
+		reader.onerror = () => reject(/* @__PURE__ */ new Error("이미지 읽기 실패"));
+		reader.readAsDataURL(file);
+	});
+	if (typeof Image === "undefined" || typeof document === "undefined") return {
+		id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+		name,
+		dataUrl: rawDataUrl
+	};
+	return await new Promise((resolve) => {
+		const img = new Image();
+		img.onload = () => {
+			let w = img.naturalWidth || img.width;
+			let h = img.naturalHeight || img.height;
+			const needsResize = w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM;
+			if (needsResize) {
+				const scale = MAX_IMAGE_DIM / Math.max(w, h);
+				w = Math.max(1, Math.round(w * scale));
+				h = Math.max(1, Math.round(h * scale));
+			}
+			if (!needsResize && file.size <= 307200) {
+				resolve({
+					id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+					name,
+					dataUrl: rawDataUrl,
+					width: w,
+					height: h
+				});
+				return;
+			}
+			try {
+				const canvas = document.createElement("canvas");
+				canvas.width = w;
+				canvas.height = h;
+				const ctx = canvas.getContext("2d");
+				if (!ctx) {
+					resolve({
+						id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+						name,
+						dataUrl: rawDataUrl,
+						width: w,
+						height: h
+					});
+					return;
+				}
+				ctx.drawImage(img, 0, 0, w, h);
+				const compressed = canvas.toDataURL("image/jpeg", .86);
+				resolve({
+					id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+					name,
+					dataUrl: compressed.length < rawDataUrl.length ? compressed : rawDataUrl,
+					width: w,
+					height: h
+				});
+			} catch {
+				resolve({
+					id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+					name,
+					dataUrl: rawDataUrl,
+					width: w,
+					height: h
+				});
+			}
+		};
+		img.onerror = () => {
+			resolve({
+				id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+				name,
+				dataUrl: rawDataUrl
+			});
+		};
+		img.src = rawDataUrl;
+	});
+}
 function ensureAiExtraStyles() {
 	if (typeof document === "undefined") return;
 	const styleId = "migoto-ai-assistant-v13-styles";
@@ -3052,6 +3250,44 @@ function ensureAiExtraStyles() {
       border-color: var(--accent);
       background: rgba(139, 124, 246, 0.14);
     }
+    .ai-attach-chip.is-image {
+      background: rgba(56, 189, 248, 0.14);
+      border-color: rgba(56, 189, 248, 0.4);
+      padding-left: 3px;
+    }
+    .ai-attach-thumb {
+      width: 16px;
+      height: 16px;
+      border-radius: 3px;
+      object-fit: cover;
+      flex-shrink: 0;
+    }
+    .ai-turn-images-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 4px;
+    }
+    .ai-turn-image-thumb {
+      max-width: 96px;
+      max-height: 72px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      object-fit: cover;
+    }
+    .ai-turn-image-pill {
+      font-size: 10px;
+      color: #7dd3fc;
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      border-radius: 4px;
+      padding: 1px 6px;
+    }
+    .ai-input-dock.is-drag-over {
+      outline: 2px dashed var(--accent);
+      outline-offset: -3px;
+      background: rgba(139, 124, 246, 0.08);
+    }
   `;
 }
 function buildAiAssistantView(context, container) {
@@ -3111,7 +3347,7 @@ function buildAiAssistantView(context, container) {
     <div class="ai-empty-title">3DMigoto / XXMI 모딩 에이전트</div>
     <div class="ai-empty-desc">실시간 스트리밍, 멀티턴 대화, 인라인 Diff 리뷰를 지원합니다.<br>질문하거나 하단 [템플릿 ▾]에서 작업을 선택해 보세요.</div>
   `;
-	function createUserTurnHeader(trimmedPrompt, sentPayload, contextDetail) {
+	function createUserTurnHeader(trimmedPrompt, sentPayload, contextDetail, images, imageNames) {
 		const userBubble = document.createElement("div");
 		userBubble.className = "ai-turn-header";
 		const userHeaderTop = document.createElement("div");
@@ -3185,6 +3421,29 @@ function buildAiAssistantView(context, container) {
 			};
 		}
 		userBubble.append(userHeaderTop, promptTextEl);
+		if (images && images.length > 0) {
+			const imgRow = document.createElement("div");
+			imgRow.className = "ai-turn-images-row";
+			for (const img of images) {
+				const thumb = document.createElement("img");
+				thumb.className = "ai-turn-image-thumb";
+				thumb.src = img.dataUrl;
+				thumb.alt = img.name;
+				thumb.title = `${img.name}${img.width ? ` (${img.width}x${img.height})` : ""}`;
+				imgRow.append(thumb);
+			}
+			userBubble.append(imgRow);
+		} else if (imageNames && imageNames.length > 0) {
+			const imgRow = document.createElement("div");
+			imgRow.className = "ai-turn-images-row";
+			for (const name of imageNames) {
+				const pill = document.createElement("span");
+				pill.className = "ai-turn-image-pill";
+				pill.textContent = `🖼 ${name}`;
+				imgRow.append(pill);
+			}
+			userBubble.append(imgRow);
+		}
 		if (payloadBox) userBubble.append(payloadBox);
 		return userBubble;
 	}
@@ -3197,7 +3456,7 @@ function buildAiAssistantView(context, container) {
 		for (const turn of storedTurns) {
 			const turnGroup = document.createElement("div");
 			turnGroup.className = "ai-turn-group";
-			const userBubble = createUserTurnHeader(turn.prompt, turn.sentPayload, turn.contextDetail);
+			const userBubble = createUserTurnHeader(turn.prompt, turn.sentPayload, turn.contextDetail, void 0, turn.imageNames);
 			const assistantBubble = document.createElement("div");
 			assistantBubble.className = "ai-assistant-bubble";
 			const metaHeader = document.createElement("div");
@@ -3249,10 +3508,12 @@ function buildAiAssistantView(context, container) {
 	const saveAttachments = () => {
 		context.storage.set(STORAGE_ATTACHED_FILES, attachedFiles);
 	};
+	let attachedImages = [];
 	const sentFileSnapshots = /* @__PURE__ */ new Map();
 	const clearConversation = () => {
 		abortActiveRequest("CLEAR");
 		storedTurns = [];
+		attachedImages = [];
 		sentFileSnapshots.clear();
 		saveTurns();
 		updateTokenBadge();
@@ -3270,8 +3531,42 @@ function buildAiAssistantView(context, container) {
 	const attachAddBtn = document.createElement("button");
 	attachAddBtn.type = "button";
 	attachAddBtn.className = "ai-attach-add-btn";
-	attachAddBtn.textContent = "+ 파일 첨부";
-	attachAddBtn.title = "AI 요청에 첨부할 파일을 선택합니다 (같은 대화에서 변경 없는 파일은 중복 전송 생략)";
+	attachAddBtn.textContent = "+ 파일";
+	attachAddBtn.title = "AI 요청에 첨부할 코드 파일을 선택합니다 (같은 대화에서 변경 없는 파일은 중복 전송 생략)";
+	const imageFileInput = document.createElement("input");
+	imageFileInput.type = "file";
+	imageFileInput.accept = "image/*";
+	imageFileInput.multiple = true;
+	imageFileInput.hidden = true;
+	const attachImgBtn = document.createElement("button");
+	attachImgBtn.type = "button";
+	attachImgBtn.className = "ai-attach-add-btn";
+	attachImgBtn.textContent = "+ 이미지";
+	attachImgBtn.title = "참고용 스크린샷/이미지를 첨부합니다 (입력창에 Ctrl+V 붙여넣기 및 드래그 앤 드롭도 지원)";
+	attachImgBtn.onclick = () => imageFileInput.click();
+	const addImageFiles = async (files) => {
+		const list = Array.from(files).filter((f) => f.type.startsWith("image/"));
+		if (list.length === 0) return;
+		for (const file of list) {
+			if (attachedImages.length >= MAX_ATTACHED_IMAGES) {
+				context.ui.showToast(`이미지는 한 번에 최대 ${MAX_ATTACHED_IMAGES}장까지 첨부할 수 있습니다.`, "warn");
+				break;
+			}
+			try {
+				const item = await compressImageFile(file);
+				attachedImages.push(item);
+			} catch {
+				context.ui.showToast(`이미지 "${file.name}" 불러오기에 실패했습니다.`, "error");
+			}
+		}
+		renderAttachChips();
+	};
+	imageFileInput.onchange = () => {
+		if (imageFileInput.files && imageFileInput.files.length > 0) {
+			addImageFiles(imageFileInput.files);
+			imageFileInput.value = "";
+		}
+	};
 	const attachMenu = document.createElement("div");
 	attachMenu.className = "ai-attach-menu";
 	attachMenu.hidden = true;
@@ -3314,6 +3609,30 @@ function buildAiAssistantView(context, container) {
 				renderAttachChips();
 			};
 			chip.append(removeBtn);
+			chipsContainer.append(chip);
+		}
+		for (const img of attachedImages) {
+			const chip = document.createElement("span");
+			chip.className = "ai-attach-chip is-image";
+			chip.title = `${img.name}${img.width ? ` (${img.width}x${img.height})` : ""}\n(다음 요청에 멀티모달 이미지로 전송됨)`;
+			const thumb = document.createElement("img");
+			thumb.className = "ai-attach-thumb";
+			thumb.src = img.dataUrl;
+			thumb.alt = img.name;
+			const nameSpan = document.createElement("span");
+			nameSpan.className = "ai-attach-chip-name";
+			nameSpan.textContent = img.name;
+			const removeBtn = document.createElement("button");
+			removeBtn.type = "button";
+			removeBtn.className = "ai-attach-chip-remove";
+			removeBtn.textContent = "×";
+			removeBtn.title = "이미지 첨부 제거";
+			removeBtn.onclick = (e) => {
+				e.stopPropagation();
+				attachedImages = attachedImages.filter((it) => it.id !== img.id);
+				renderAttachChips();
+			};
+			chip.append(thumb, nameSpan, removeBtn);
 			chipsContainer.append(chip);
 		}
 	}
@@ -3413,7 +3732,7 @@ function buildAiAssistantView(context, container) {
 		else openAttachMenu();
 	};
 	attachAddWrap.append(attachAddBtn, attachMenu);
-	attachBar.append(attachAddWrap, chipsContainer);
+	attachBar.append(attachAddWrap, attachImgBtn, imageFileInput, chipsContainer);
 	const dockTop = document.createElement("div");
 	dockTop.className = "ai-input-dock-top";
 	const dockOptions = document.createElement("div");
@@ -3595,6 +3914,40 @@ function buildAiAssistantView(context, container) {
 			sendMessage(dockTextarea.value);
 		}
 	};
+	dockTextarea.addEventListener("paste", (e) => {
+		const items = e.clipboardData?.items;
+		if (!items) return;
+		const pastedImages = [];
+		for (let i = 0; i < items.length; i++) if (items[i].type.startsWith("image/")) {
+			const f = items[i].getAsFile();
+			if (f) pastedImages.push(f);
+		}
+		if (pastedImages.length > 0) {
+			e.preventDefault();
+			addImageFiles(pastedImages);
+			context.ui.showToast(`클립보드 이미지 ${pastedImages.length}장이 첨부되었습니다.`, "info");
+		}
+	});
+	inputDock.addEventListener("dragover", (e) => {
+		if (e.dataTransfer?.types?.includes("Files")) {
+			e.preventDefault();
+			inputDock.classList.add("is-drag-over");
+		}
+	});
+	inputDock.addEventListener("dragleave", () => {
+		inputDock.classList.remove("is-drag-over");
+	});
+	inputDock.addEventListener("drop", (e) => {
+		inputDock.classList.remove("is-drag-over");
+		const files = e.dataTransfer?.files;
+		if (files && files.length > 0) {
+			const imgs = Array.from(files).filter((f) => f.type.startsWith("image/"));
+			if (imgs.length > 0) {
+				e.preventDefault();
+				addImageFiles(imgs);
+			}
+		}
+	});
 	sendBtn.onclick = () => sendMessage(dockTextarea.value);
 	dockMain.append(dockTextarea, sendBtn);
 	inputDock.append(attachBar, dockTop, dockMain);
@@ -3669,14 +4022,18 @@ function buildAiAssistantView(context, container) {
 			dockTextarea.style.height = "38px";
 			dockTextarea.style.overflowY = "hidden";
 		} else dockTextarea.style.overflowY = "hidden";
+		const turnImages = [...attachedImages];
+		attachedImages = [];
+		renderAttachChips();
 		const ctxResult = await buildAttachmentsContext(context, trimmedPrompt, contextSelect.value === "full" ? "full" : "smart", attachedFiles, sentFileSnapshots);
 		const promptWithContext = ctxResult.promptText;
 		const historyMessages = buildHistoryMessages();
 		const historyInfo = historyMessages.length > 0 ? ` + 이전 대화 ${historyMessages.length / 2}턴` : "";
-		const contextDetailText = `${ctxResult.detail}${historyInfo}`;
+		const imageInfo = turnImages.length > 0 ? ` + 이미지 ${turnImages.length}장` : "";
+		const contextDetailText = `${ctxResult.detail}${imageInfo}${historyInfo}`;
 		const turnGroup = document.createElement("div");
 		turnGroup.className = "ai-turn-group";
-		const userBubble = createUserTurnHeader(trimmedPrompt, promptWithContext, contextDetailText);
+		const userBubble = createUserTurnHeader(trimmedPrompt, promptWithContext, contextDetailText, turnImages);
 		turnGroup.append(userBubble);
 		const assistantBubble = document.createElement("div");
 		assistantBubble.className = "ai-assistant-bubble";
@@ -3731,6 +4088,7 @@ function buildAiAssistantView(context, container) {
 				apiKey,
 				model,
 				userPromptWithContext: promptWithContext,
+				images: turnImages,
 				history: historyMessages,
 				attachedFiles,
 				enableTools: true,
@@ -3822,6 +4180,7 @@ function buildAiAssistantView(context, container) {
 				sentPayload: storedPayload,
 				contextDetail: contextDetailText,
 				attachedFiles: turnAttachments,
+				imageNames: turnImages.length > 0 ? turnImages.map((img) => img.name) : void 0,
 				toolLogs: response.toolLogs,
 				reply: response.content,
 				reasoning: response.reasoning || void 0,

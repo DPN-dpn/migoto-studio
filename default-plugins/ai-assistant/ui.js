@@ -26,6 +26,89 @@ function formatTokenCount(tokens) {
 	if (tokens >= 1e3) return `~${(tokens / 1e3).toFixed(1)}k tok`;
 	return `~${tokens} tok`;
 }
+var MAX_ATTACHED_IMAGES = 4;
+var MAX_IMAGE_DIM = 1600;
+/**
+* 이미지 File/Blob을 최대 1600px로 자동 리사이즈·압축하여 data URL로 변환합니다.
+*/
+async function compressImageFile(file, fallbackName = "clipboard.png") {
+	const name = file.name || fallbackName;
+	const rawDataUrl = await new Promise((resolve, reject) => {
+		const reader = new FileReader();
+		reader.onload = () => resolve(String(reader.result || ""));
+		reader.onerror = () => reject(/* @__PURE__ */ new Error("이미지 읽기 실패"));
+		reader.readAsDataURL(file);
+	});
+	if (typeof Image === "undefined" || typeof document === "undefined") return {
+		id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+		name,
+		dataUrl: rawDataUrl
+	};
+	return await new Promise((resolve) => {
+		const img = new Image();
+		img.onload = () => {
+			let w = img.naturalWidth || img.width;
+			let h = img.naturalHeight || img.height;
+			const needsResize = w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM;
+			if (needsResize) {
+				const scale = MAX_IMAGE_DIM / Math.max(w, h);
+				w = Math.max(1, Math.round(w * scale));
+				h = Math.max(1, Math.round(h * scale));
+			}
+			if (!needsResize && file.size <= 307200) {
+				resolve({
+					id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+					name,
+					dataUrl: rawDataUrl,
+					width: w,
+					height: h
+				});
+				return;
+			}
+			try {
+				const canvas = document.createElement("canvas");
+				canvas.width = w;
+				canvas.height = h;
+				const ctx = canvas.getContext("2d");
+				if (!ctx) {
+					resolve({
+						id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+						name,
+						dataUrl: rawDataUrl,
+						width: w,
+						height: h
+					});
+					return;
+				}
+				ctx.drawImage(img, 0, 0, w, h);
+				const compressed = canvas.toDataURL("image/jpeg", .86);
+				resolve({
+					id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+					name,
+					dataUrl: compressed.length < rawDataUrl.length ? compressed : rawDataUrl,
+					width: w,
+					height: h
+				});
+			} catch {
+				resolve({
+					id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+					name,
+					dataUrl: rawDataUrl,
+					width: w,
+					height: h
+				});
+			}
+		};
+		img.onerror = () => {
+			resolve({
+				id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+				name,
+				dataUrl: rawDataUrl
+			});
+		};
+		img.src = rawDataUrl;
+	});
+}
 function ensureAiExtraStyles() {
 	if (typeof document === "undefined") return;
 	const styleId = "migoto-ai-assistant-v13-styles";
@@ -480,6 +563,44 @@ function ensureAiExtraStyles() {
       border-color: var(--accent);
       background: rgba(139, 124, 246, 0.14);
     }
+    .ai-attach-chip.is-image {
+      background: rgba(56, 189, 248, 0.14);
+      border-color: rgba(56, 189, 248, 0.4);
+      padding-left: 3px;
+    }
+    .ai-attach-thumb {
+      width: 16px;
+      height: 16px;
+      border-radius: 3px;
+      object-fit: cover;
+      flex-shrink: 0;
+    }
+    .ai-turn-images-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 4px;
+    }
+    .ai-turn-image-thumb {
+      max-width: 96px;
+      max-height: 72px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      object-fit: cover;
+    }
+    .ai-turn-image-pill {
+      font-size: 10px;
+      color: #7dd3fc;
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      border-radius: 4px;
+      padding: 1px 6px;
+    }
+    .ai-input-dock.is-drag-over {
+      outline: 2px dashed var(--accent);
+      outline-offset: -3px;
+      background: rgba(139, 124, 246, 0.08);
+    }
   `;
 }
 function buildAiAssistantView(context, container) {
@@ -539,7 +660,7 @@ function buildAiAssistantView(context, container) {
     <div class="ai-empty-title">3DMigoto / XXMI 모딩 에이전트</div>
     <div class="ai-empty-desc">실시간 스트리밍, 멀티턴 대화, 인라인 Diff 리뷰를 지원합니다.<br>질문하거나 하단 [템플릿 ▾]에서 작업을 선택해 보세요.</div>
   `;
-	function createUserTurnHeader(trimmedPrompt, sentPayload, contextDetail) {
+	function createUserTurnHeader(trimmedPrompt, sentPayload, contextDetail, images, imageNames) {
 		const userBubble = document.createElement("div");
 		userBubble.className = "ai-turn-header";
 		const userHeaderTop = document.createElement("div");
@@ -613,6 +734,29 @@ function buildAiAssistantView(context, container) {
 			};
 		}
 		userBubble.append(userHeaderTop, promptTextEl);
+		if (images && images.length > 0) {
+			const imgRow = document.createElement("div");
+			imgRow.className = "ai-turn-images-row";
+			for (const img of images) {
+				const thumb = document.createElement("img");
+				thumb.className = "ai-turn-image-thumb";
+				thumb.src = img.dataUrl;
+				thumb.alt = img.name;
+				thumb.title = `${img.name}${img.width ? ` (${img.width}x${img.height})` : ""}`;
+				imgRow.append(thumb);
+			}
+			userBubble.append(imgRow);
+		} else if (imageNames && imageNames.length > 0) {
+			const imgRow = document.createElement("div");
+			imgRow.className = "ai-turn-images-row";
+			for (const name of imageNames) {
+				const pill = document.createElement("span");
+				pill.className = "ai-turn-image-pill";
+				pill.textContent = `🖼 ${name}`;
+				imgRow.append(pill);
+			}
+			userBubble.append(imgRow);
+		}
 		if (payloadBox) userBubble.append(payloadBox);
 		return userBubble;
 	}
@@ -625,7 +769,7 @@ function buildAiAssistantView(context, container) {
 		for (const turn of storedTurns) {
 			const turnGroup = document.createElement("div");
 			turnGroup.className = "ai-turn-group";
-			const userBubble = createUserTurnHeader(turn.prompt, turn.sentPayload, turn.contextDetail);
+			const userBubble = createUserTurnHeader(turn.prompt, turn.sentPayload, turn.contextDetail, void 0, turn.imageNames);
 			const assistantBubble = document.createElement("div");
 			assistantBubble.className = "ai-assistant-bubble";
 			const metaHeader = document.createElement("div");
@@ -677,10 +821,12 @@ function buildAiAssistantView(context, container) {
 	const saveAttachments = () => {
 		context.storage.set(STORAGE_ATTACHED_FILES, attachedFiles);
 	};
+	let attachedImages = [];
 	const sentFileSnapshots = /* @__PURE__ */ new Map();
 	const clearConversation = () => {
 		abortActiveRequest("CLEAR");
 		storedTurns = [];
+		attachedImages = [];
 		sentFileSnapshots.clear();
 		saveTurns();
 		updateTokenBadge();
@@ -698,8 +844,42 @@ function buildAiAssistantView(context, container) {
 	const attachAddBtn = document.createElement("button");
 	attachAddBtn.type = "button";
 	attachAddBtn.className = "ai-attach-add-btn";
-	attachAddBtn.textContent = "+ 파일 첨부";
-	attachAddBtn.title = "AI 요청에 첨부할 파일을 선택합니다 (같은 대화에서 변경 없는 파일은 중복 전송 생략)";
+	attachAddBtn.textContent = "+ 파일";
+	attachAddBtn.title = "AI 요청에 첨부할 코드 파일을 선택합니다 (같은 대화에서 변경 없는 파일은 중복 전송 생략)";
+	const imageFileInput = document.createElement("input");
+	imageFileInput.type = "file";
+	imageFileInput.accept = "image/*";
+	imageFileInput.multiple = true;
+	imageFileInput.hidden = true;
+	const attachImgBtn = document.createElement("button");
+	attachImgBtn.type = "button";
+	attachImgBtn.className = "ai-attach-add-btn";
+	attachImgBtn.textContent = "+ 이미지";
+	attachImgBtn.title = "참고용 스크린샷/이미지를 첨부합니다 (입력창에 Ctrl+V 붙여넣기 및 드래그 앤 드롭도 지원)";
+	attachImgBtn.onclick = () => imageFileInput.click();
+	const addImageFiles = async (files) => {
+		const list = Array.from(files).filter((f) => f.type.startsWith("image/"));
+		if (list.length === 0) return;
+		for (const file of list) {
+			if (attachedImages.length >= MAX_ATTACHED_IMAGES) {
+				context.ui.showToast(`이미지는 한 번에 최대 ${MAX_ATTACHED_IMAGES}장까지 첨부할 수 있습니다.`, "warn");
+				break;
+			}
+			try {
+				const item = await compressImageFile(file);
+				attachedImages.push(item);
+			} catch {
+				context.ui.showToast(`이미지 "${file.name}" 불러오기에 실패했습니다.`, "error");
+			}
+		}
+		renderAttachChips();
+	};
+	imageFileInput.onchange = () => {
+		if (imageFileInput.files && imageFileInput.files.length > 0) {
+			addImageFiles(imageFileInput.files);
+			imageFileInput.value = "";
+		}
+	};
 	const attachMenu = document.createElement("div");
 	attachMenu.className = "ai-attach-menu";
 	attachMenu.hidden = true;
@@ -742,6 +922,30 @@ function buildAiAssistantView(context, container) {
 				renderAttachChips();
 			};
 			chip.append(removeBtn);
+			chipsContainer.append(chip);
+		}
+		for (const img of attachedImages) {
+			const chip = document.createElement("span");
+			chip.className = "ai-attach-chip is-image";
+			chip.title = `${img.name}${img.width ? ` (${img.width}x${img.height})` : ""}\n(다음 요청에 멀티모달 이미지로 전송됨)`;
+			const thumb = document.createElement("img");
+			thumb.className = "ai-attach-thumb";
+			thumb.src = img.dataUrl;
+			thumb.alt = img.name;
+			const nameSpan = document.createElement("span");
+			nameSpan.className = "ai-attach-chip-name";
+			nameSpan.textContent = img.name;
+			const removeBtn = document.createElement("button");
+			removeBtn.type = "button";
+			removeBtn.className = "ai-attach-chip-remove";
+			removeBtn.textContent = "×";
+			removeBtn.title = "이미지 첨부 제거";
+			removeBtn.onclick = (e) => {
+				e.stopPropagation();
+				attachedImages = attachedImages.filter((it) => it.id !== img.id);
+				renderAttachChips();
+			};
+			chip.append(thumb, nameSpan, removeBtn);
 			chipsContainer.append(chip);
 		}
 	}
@@ -841,7 +1045,7 @@ function buildAiAssistantView(context, container) {
 		else openAttachMenu();
 	};
 	attachAddWrap.append(attachAddBtn, attachMenu);
-	attachBar.append(attachAddWrap, chipsContainer);
+	attachBar.append(attachAddWrap, attachImgBtn, imageFileInput, chipsContainer);
 	const dockTop = document.createElement("div");
 	dockTop.className = "ai-input-dock-top";
 	const dockOptions = document.createElement("div");
@@ -1023,6 +1227,40 @@ function buildAiAssistantView(context, container) {
 			sendMessage(dockTextarea.value);
 		}
 	};
+	dockTextarea.addEventListener("paste", (e) => {
+		const items = e.clipboardData?.items;
+		if (!items) return;
+		const pastedImages = [];
+		for (let i = 0; i < items.length; i++) if (items[i].type.startsWith("image/")) {
+			const f = items[i].getAsFile();
+			if (f) pastedImages.push(f);
+		}
+		if (pastedImages.length > 0) {
+			e.preventDefault();
+			addImageFiles(pastedImages);
+			context.ui.showToast(`클립보드 이미지 ${pastedImages.length}장이 첨부되었습니다.`, "info");
+		}
+	});
+	inputDock.addEventListener("dragover", (e) => {
+		if (e.dataTransfer?.types?.includes("Files")) {
+			e.preventDefault();
+			inputDock.classList.add("is-drag-over");
+		}
+	});
+	inputDock.addEventListener("dragleave", () => {
+		inputDock.classList.remove("is-drag-over");
+	});
+	inputDock.addEventListener("drop", (e) => {
+		inputDock.classList.remove("is-drag-over");
+		const files = e.dataTransfer?.files;
+		if (files && files.length > 0) {
+			const imgs = Array.from(files).filter((f) => f.type.startsWith("image/"));
+			if (imgs.length > 0) {
+				e.preventDefault();
+				addImageFiles(imgs);
+			}
+		}
+	});
 	sendBtn.onclick = () => sendMessage(dockTextarea.value);
 	dockMain.append(dockTextarea, sendBtn);
 	inputDock.append(attachBar, dockTop, dockMain);
@@ -1097,15 +1335,19 @@ function buildAiAssistantView(context, container) {
 			dockTextarea.style.height = "38px";
 			dockTextarea.style.overflowY = "hidden";
 		} else dockTextarea.style.overflowY = "hidden";
+		const turnImages = [...attachedImages];
+		attachedImages = [];
+		renderAttachChips();
 		const contextMode = contextSelect.value === "full" ? "full" : "smart";
 		const ctxResult = await buildAttachmentsContext(context, trimmedPrompt, contextMode, attachedFiles, sentFileSnapshots);
 		const promptWithContext = ctxResult.promptText;
 		const historyMessages = buildHistoryMessages();
 		const historyInfo = historyMessages.length > 0 ? ` + 이전 대화 ${historyMessages.length / 2}턴` : "";
-		const contextDetailText = `${ctxResult.detail}${historyInfo}`;
+		const imageInfo = turnImages.length > 0 ? ` + 이미지 ${turnImages.length}장` : "";
+		const contextDetailText = `${ctxResult.detail}${imageInfo}${historyInfo}`;
 		const turnGroup = document.createElement("div");
 		turnGroup.className = "ai-turn-group";
-		const userBubble = createUserTurnHeader(trimmedPrompt, promptWithContext, contextDetailText);
+		const userBubble = createUserTurnHeader(trimmedPrompt, promptWithContext, contextDetailText, turnImages);
 		turnGroup.append(userBubble);
 		const assistantBubble = document.createElement("div");
 		assistantBubble.className = "ai-assistant-bubble";
@@ -1160,6 +1402,7 @@ function buildAiAssistantView(context, container) {
 				apiKey,
 				model,
 				userPromptWithContext: promptWithContext,
+				images: turnImages,
 				history: historyMessages,
 				attachedFiles,
 				enableTools: true,
@@ -1251,6 +1494,7 @@ function buildAiAssistantView(context, container) {
 				sentPayload: storedPayload,
 				contextDetail: contextDetailText,
 				attachedFiles: turnAttachments,
+				imageNames: turnImages.length > 0 ? turnImages.map((img) => img.name) : void 0,
 				toolLogs: response.toolLogs,
 				reply: response.content,
 				reasoning: response.reasoning || void 0,

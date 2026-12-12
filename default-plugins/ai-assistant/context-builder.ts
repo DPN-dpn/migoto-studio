@@ -21,28 +21,28 @@ export interface PromptTemplateItem {
 
 export const AI_TEMPLATES: PromptTemplateItem[] = [
   {
-    label: '[분석] 문법 및 오류 분석',
-    text: '첨부된 INI 파일의 문법적 오류나 권장되지 않는 작성 방식을 3DMigoto/XXMI(ZZMI·SRMI·help.ini 포함) 규격 기준으로 검사하고 개선안을 제시해 줘.',
+    label: '[모딩] 인게임 오류 진단 (스크린샷 기반)',
+    text: '첨부한 스크린샷과 현재 모드 폴더의 INI/HLSL 파일을 분석해 렌더링 이상(투명도/노멀/슬롯/컬링 등)의 원인을 진단하고 수정안을 제안해 줘.',
+  },
+  {
+    label: '[모딩] 파츠별 토글 키 세트 자동 구성',
+    text: '현재 모드의 파츠 및 슬롯 구조를 파악한 뒤, 파츠별로 켜고 끌 수 있는 [Constants], [KeyToggle], [TextureOverride] 섹션 세트를 구성해 줘.',
+  },
+  {
+    label: '[모딩] 반투명 / TTL / CustomShader 적용',
+    text: '현재 모드에서 반투명(CustomShader 또는 ZZMI TTL)을 적용할 대상 섹션을 찾아 알파 블렌딩 및 셰이더 연동 수정안을 만들어 줘.',
+  },
+  {
+    label: '[분석] INI 문법·네임스페이스·슬롯 종합 점검',
+    text: '현재 모드 INI 파일의 문법 오류, 미선언 변수, 네임스페이스, 텍스처 슬롯 구성을 3DMigoto/XXMI(ZZMI·SRMI·help.ini 포함) 규격 기준으로 점검해 줘.',
   },
   {
     label: '[수정] 첨부 코드 개선/설명',
     text: '첨부된 코드의 동작을 설명하고, 버그나 개선할 점이 있다면 수정된 코드를 제안해 줘.',
   },
   {
-    label: '[생성] 토글 키 섹션 생성',
-    text: 'F1 키를 누르면 텍스처를 켜고 끄는 완전한 [KeyToggle] 및 관련 [Constants], [TextureOverride] 섹션을 만들어 줘.',
-  },
-  {
     label: '[주석] 섹션 한글 상세 주석',
-    text: '첨부된 파일의 각 섹션 위에 어떤 역할을 하는지 한국어로 상세한 주석을 달아줘.',
-  },
-  {
-    label: '[생성] 텍스처 오버라이드 기본형',
-    text: '해시 값을 기반으로 텍스처를 교체하는 표준 [TextureOverride] 섹션 템플릿을 작성해 줘.',
-  },
-  {
-    label: '[생성] 상수 및 커맨드리스트 생성',
-    text: '조건 분기 및 변수 제어를 위한 [Constants] 및 [CommandList] 섹션 예제를 만들어 줘.',
+    text: '현재 INI 파일의 각 섹션 위에 어떤 역할을 하는지 한국어로 상세한 주석을 달아줘.',
   },
   {
     label: '---',
