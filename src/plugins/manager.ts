@@ -132,6 +132,73 @@ export const DEFAULT_PLUGIN_ORDER: readonly string[] = [
   'ai-assistant',
 ];
 
+export interface OfficialPluginCatalogItem {
+  id: string;
+  aliases?: string[];
+  name: string;
+  description: string;
+  source: 'bundled' | 'github';
+  githubUrl?: string;
+  desktopOnly?: boolean;
+}
+
+export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginCatalogItem[] = [
+  {
+    id: 'custom-lint',
+    name: '커스텀 린트',
+    description: 'ZZMI 슬롯픽스/TTL 투명도 및 SRMI 전용 문법을 검사하고 모드 템플릿을 제공합니다.',
+    source: 'bundled',
+  },
+  {
+    id: 'texture-library',
+    name: '텍스처 라이브러리',
+    description: 'DDS 및 이미지 파일을 에디터 탭 내에서 인터랙티브하게 검사하고 미리봅니다.',
+    source: 'bundled',
+  },
+  {
+    id: 'python-runner',
+    name: 'Python 실행기',
+    description: 'Python 스크립트를 에디터에서 직접 실행하고 결과를 확인합니다.',
+    source: 'bundled',
+    desktopOnly: true,
+  },
+  {
+    id: 'ai-assistant',
+    name: 'AI 모딩 에이전트',
+    description: 'Gemini, OpenAI, OpenRouter, DeepSeek, Ollama/LM Studio 연동 AI 모딩 에이전트입니다.',
+    source: 'bundled',
+  },
+  {
+    id: 'xxmi-toggle-manager',
+    aliases: ['toggle-manager'],
+    name: '토글 키 매니저',
+    description: '토글 키, 변수, 순환 상태를 시각화하고 편집합니다. (GitHub 공식)',
+    source: 'github',
+    githubUrl: 'https://github.com/DPN-dpn/toggle-editor-for-migoto-studio',
+  },
+  {
+    id: 'mod-3d-viewer',
+    name: '3D 모드 뷰어',
+    description: '모드 3D 모델 및 텍스처를 독립 창에서 실시간 시각화합니다. (GitHub 공식)',
+    source: 'github',
+    githubUrl: 'https://github.com/DPN-dpn/mod-viewer-for-migoto-studio',
+  },
+  {
+    id: 'transparency-injector',
+    name: '반투명 주입기',
+    description: 'drawindexed 구문에 CustomShader 또는 TTL 반투명 구문을 세트 단위로 주입·관리합니다. (GitHub 공식)',
+    source: 'github',
+    githubUrl: 'https://github.com/DPN-dpn/transparency-for-migoto-studio',
+  },
+  {
+    id: 'copy-vb0-injector',
+    name: 'Copy VB0 주입기',
+    description: '다른 파츠의 drawindexed 메쉬를 copy vb0 방식으로 대상 섹션에 이동·주입합니다. (GitHub 공식)',
+    source: 'github',
+    githubUrl: 'https://github.com/DPN-dpn/copy-vb0-for-migoto-studio',
+  },
+];
+
 export class PluginManager {
   private plugins: Map<string, PluginInstance> = new Map();
   private sidebarViews: Map<string, RegisteredSidebarView> = new Map();
@@ -1476,6 +1543,94 @@ export class PluginManager {
     appLogger.info('Plugin', `GitHub 플러그인 "${manifest.name}" (v${manifest.version}) 설치 완료!`);
     this.showToast(`GitHub 플러그인 "${manifest.name}" (v${manifest.version}) 설치가 완료되었습니다!`, 'info');
     return true;
+  }
+
+  /**
+   * 기본 내장 및 설치파일 포함 공식 플러그인 카탈로그와 현재 설치 상태를 반환합니다.
+   */
+  getOfficialPluginCatalog(): Array<OfficialPluginCatalogItem & { installed?: PluginInstance }> {
+    const isWeb = platform().kind === 'web';
+    return OFFICIAL_PLUGIN_CATALOG.filter((item) => !(isWeb && item.desktopOnly)).map((item) => {
+      let installed = this.plugins.get(item.id);
+      if (!installed && item.aliases) {
+        for (const alias of item.aliases) {
+          installed = this.plugins.get(alias);
+          if (installed) break;
+        }
+      }
+      if (!installed && item.githubUrl) {
+        const ref = parseGitHubUrl(item.githubUrl);
+        if (ref) {
+          for (const [pid, src] of this.githubSources.entries()) {
+            if (
+              src.owner.toLowerCase() === ref.owner.toLowerCase() &&
+              src.repo.toLowerCase() === ref.repo.toLowerCase()
+            ) {
+              installed = this.plugins.get(pid);
+              if (installed) break;
+            }
+          }
+        }
+      }
+      return { ...item, installed };
+    });
+  }
+
+  /**
+   * 기본 내장 또는 설치파일 포함 공식 플러그인을 증분 방식으로 설치/재설치합니다.
+   */
+  async reinstallOfficialPlugin(catalogId: string): Promise<boolean> {
+    const item = OFFICIAL_PLUGIN_CATALOG.find(
+      (c) => c.id === catalogId || c.aliases?.includes(catalogId),
+    );
+    if (!item) {
+      this.showToast(`알 수 없는 공식 플러그인입니다: ${catalogId}`, 'warn');
+      return false;
+    }
+
+    if (item.source === 'github' && item.githubUrl) {
+      return await this.installPluginFromGitHub(item.githubUrl);
+    }
+
+    if (!platform().reinstallBundledPlugin) {
+      this.showToast('현재 환경에서는 기본 내장 플러그인 재설치를 지원하지 않습니다.', 'warn');
+      return false;
+    }
+
+    try {
+      const disk = await platform().reinstallBundledPlugin!(item.id);
+      if (!disk || !disk.manifestJson || !disk.scriptContent) {
+        this.showToast(`기본 플러그인 "${item.name}" 복구에 실패했습니다.`, 'error');
+        return false;
+      }
+
+      const manifest: PluginManifest = JSON.parse(disk.manifestJson);
+      const isAlreadyInstalled = this.plugins.has(manifest.id);
+      const prevOrder = this.getPluginOrder();
+
+      const newInstance: PluginInstance = {
+        manifest,
+        enabled: true,
+        isBuiltin: false,
+        path: disk.path,
+        scriptContent: disk.scriptContent,
+        entryPath: disk.entryPath || 'plugin.js',
+        files: disk.files,
+      };
+
+      await this.applyPluginIncremental(newInstance, {
+        isAlreadyInstalled,
+        prevOrder,
+      });
+
+      this.emitLifecycle('installed', manifest.id, manifest);
+      this.showToast(`기본 플러그인 "${manifest.name}" (v${manifest.version})이(가) 재설치되었습니다.`, 'info');
+      return true;
+    } catch (err: any) {
+      appLogger.error('Plugin', `기본 플러그인 재설치 실패 (${item.id}): ${err?.message || err}`);
+      this.showToast(`기본 플러그인 재설치 실패: ${err?.message || err}`, 'error');
+      return false;
+    }
   }
 
   /**

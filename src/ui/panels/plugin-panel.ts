@@ -1,5 +1,6 @@
 import { platform } from '../../platform';
 import { type PluginManager, type PluginInstance, renderPluginIcon } from '../../plugins';
+import { openModal } from '../modals/modal';
 import { openConfirmModal, openPromptModal } from '../modals/confirm-ui';
 import { openExternalUrl } from '../../updater/updater';
 
@@ -128,6 +129,23 @@ export class PluginPanel {
       }
     };
     actions.append(addGithubBtn);
+
+    // [재설치] 버튼: 기본 내장 및 설치파일 포함 공식 플러그인 설치/재설치 모달
+    const reinstallBtn = document.createElement('button');
+    reinstallBtn.className = 'icon-btn';
+    reinstallBtn.title = '기본 / 공식 플러그인 재설치';
+    reinstallBtn.setAttribute('aria-label', '기본 / 공식 플러그인 재설치');
+    reinstallBtn.innerHTML = `
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+        <polyline points="7 10 12 15 17 10"></polyline>
+        <line x1="12" y1="15" x2="12" y2="3"></line>
+      </svg>
+    `;
+    reinstallBtn.onclick = () => {
+      this.openOfficialReinstallModal();
+    };
+    actions.append(reinstallBtn);
 
     // 새 플러그인 템플릿 직접 만들기 버튼 (데스크톱 전용)
     if (isDesktop) {
@@ -682,5 +700,128 @@ export class PluginPanel {
     card.append(topRow, cardBody);
 
     return card;
+  }
+
+  private openOfficialReinstallModal() {
+    const body = document.createElement('div');
+    body.style.cssText = 'display:flex; flex-direction:column; gap:12px; min-width:360px; max-width:560px; max-height:70vh; overflow-y:auto;';
+
+    let isBusy = false;
+
+    const renderContent = () => {
+      body.replaceChildren();
+      const catalog = this.manager.getOfficialPluginCatalog();
+      const bundledItems = catalog.filter((c) => c.source === 'bundled');
+      const githubItems = catalog.filter((c) => c.source === 'github');
+      const missingItems = catalog.filter((c) => !c.installed);
+
+      // 상단 안내 + 미설치 일괄 복구 버튼
+      const topBar = document.createElement('div');
+      topBar.style.cssText = 'display:flex; align-items:center; justify-content:space-between; gap:10px; padding-bottom:8px; border-bottom:1px solid var(--border);';
+
+      const desc = document.createElement('div');
+      desc.style.cssText = 'font-size:12px; color:var(--fg-dim); line-height:1.4;';
+      desc.textContent = '삭제되었거나 손상된 기본 내장 플러그인 및 설치파일 포함 공식 플러그인을 개별 또는 일괄 재설치할 수 있습니다.';
+
+      const installMissingBtn = document.createElement('button');
+      installMissingBtn.type = 'button';
+      installMissingBtn.className = 'primary small-btn';
+      installMissingBtn.style.cssText = 'flex-shrink:0; white-space:nowrap;';
+      installMissingBtn.textContent =
+        missingItems.length > 0 ? `미설치 모두 설치 (${missingItems.length})` : '모두 설치됨';
+      installMissingBtn.disabled = isBusy || missingItems.length === 0;
+      installMissingBtn.onclick = async () => {
+        if (isBusy || missingItems.length === 0) return;
+        isBusy = true;
+        renderContent();
+        try {
+          for (const item of missingItems) {
+            await this.manager.reinstallOfficialPlugin(item.id);
+          }
+        } finally {
+          isBusy = false;
+          renderContent();
+        }
+      };
+
+      topBar.append(desc, installMissingBtn);
+      body.append(topBar);
+
+      const renderGroup = (title: string, items: typeof catalog) => {
+        if (items.length === 0) return;
+        const section = document.createElement('div');
+        section.style.cssText = 'display:flex; flex-direction:column; gap:6px;';
+
+        const heading = document.createElement('div');
+        heading.style.cssText = 'font-size:11px; font-weight:600; color:var(--fg-dim); text-transform:uppercase; letter-spacing:0.03em;';
+        heading.textContent = title;
+        section.append(heading);
+
+        for (const item of items) {
+          const row = document.createElement('div');
+          row.style.cssText =
+            'display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 10px; border:1px solid var(--border); border-radius:6px; background:var(--bg-elev);';
+
+          const info = document.createElement('div');
+          info.style.cssText = 'min-width:0; flex:1; display:flex; flex-direction:column; gap:2px;';
+
+          const nameLine = document.createElement('div');
+          nameLine.style.cssText = 'display:flex; align-items:center; gap:6px; flex-wrap:wrap;';
+
+          const nameEl = document.createElement('span');
+          nameEl.style.cssText = 'font-size:12.5px; font-weight:600; color:var(--fg);';
+          nameEl.textContent = item.name;
+
+          const statusBadge = document.createElement('span');
+          if (item.installed) {
+            statusBadge.style.cssText =
+              'font-size:10px; padding:1px 6px; border-radius:4px; background:rgba(46,160,67,0.18); color:#86efac; border:1px solid rgba(46,160,67,0.35);';
+            statusBadge.textContent = `설치됨 v${item.installed.manifest.version}`;
+          } else {
+            statusBadge.style.cssText =
+              'font-size:10px; padding:1px 6px; border-radius:4px; background:rgba(245,158,11,0.16); color:#fcd34d; border:1px solid rgba(245,158,11,0.35);';
+            statusBadge.textContent = '미설치';
+          }
+
+          nameLine.append(nameEl, statusBadge);
+
+          const descEl = document.createElement('div');
+          descEl.style.cssText = 'font-size:11px; color:var(--fg-dim); line-height:1.35;';
+          descEl.textContent = item.description;
+
+          info.append(nameLine, descEl);
+
+          const actionBtn = document.createElement('button');
+          actionBtn.type = 'button';
+          actionBtn.className = item.installed ? 'small-btn' : 'primary small-btn';
+          actionBtn.style.cssText = 'flex-shrink:0; white-space:nowrap;';
+          actionBtn.textContent = item.installed ? '재설치' : '설치';
+          actionBtn.disabled = isBusy;
+          actionBtn.onclick = async () => {
+            if (isBusy) return;
+            isBusy = true;
+            actionBtn.textContent = '설치 중...';
+            renderContent();
+            try {
+              await this.manager.reinstallOfficialPlugin(item.id);
+            } finally {
+              isBusy = false;
+              renderContent();
+            }
+          };
+
+          row.append(info, actionBtn);
+          section.append(row);
+        }
+
+        body.append(section);
+      };
+
+      renderGroup('기본 내장 플러그인 (오프라인 즉시 복구)', bundledItems);
+      renderGroup('설치 파일 포함 공식 플러그인 (GitHub)', githubItems);
+    };
+
+    renderContent();
+    openModal('기본 / 공식 플러그인 재설치', body);
   }
 }

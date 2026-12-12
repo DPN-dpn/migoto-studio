@@ -5,6 +5,8 @@ import { decodeDDS } from '../default-plugins/texture-library/dds-decoder.ts';
 import pythonRunnerPlugin from '../default-plugins/python-runner/index.ts';
 import textureLibraryPlugin from '../default-plugins/texture-library/index.ts';
 import aiAssistantPlugin from '../default-plugins/ai-assistant/index.ts';
+import { splitThinkingContent, detectProviderPreset } from '../default-plugins/ai-assistant/api.ts';
+import { buildPromptContext } from '../default-plugins/ai-assistant/context-builder.ts';
 import customLintPlugin from '../default-plugins/custom-lint/index.ts';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -2525,6 +2527,78 @@ test('collectAffectedPluginIds safely handles circular dependencies', () => {
   assert.deepEqual(Array.from(affected).sort(), ['alpha', 'beta']);
   assert.equal(affected.has('gamma'), false);
 });
+
+test('AI assistant splitThinkingContent extracts <think> blocks including streaming partial tags', () => {
+  const closed = splitThinkingContent('<think>내부 추론 내용</think>\n[Constants]\nglobal $x = 1');
+  assert.equal(closed.reasoning, '내부 추론 내용');
+  assert.equal(closed.content, '[Constants]\nglobal $x = 1');
+
+  const streaming = splitThinkingContent('<think>아직 생각 중...');
+  assert.equal(streaming.reasoning, '아직 생각 중...');
+  assert.equal(streaming.content, '');
+});
+
+test('AI assistant detectProviderPreset recognizes modern providers', () => {
+  assert.equal(detectProviderPreset('https://generativelanguage.googleapis.com/v1beta/openai')?.id, 'gemini');
+  assert.equal(detectProviderPreset('https://api.openai.com/v1')?.id, 'openai');
+  assert.equal(detectProviderPreset('https://openrouter.ai/api/v1')?.id, 'openrouter');
+  assert.equal(detectProviderPreset('https://api.deepseek.com/v1')?.id, 'deepseek');
+  assert.equal(detectProviderPreset('http://localhost:11434/v1')?.id, 'ollama');
+  assert.equal(detectProviderPreset('http://localhost:1234/v1')?.id, 'lmstudio');
+});
+
+test('AI assistant buildPromptContext supports selection mode and falls back to smart when empty', () => {
+  const mockCtx: any = {
+    workspace: { getCurrentFile: () => ({ name: 'mod.ini', path: '/mod.ini', location: 'disk' }) },
+    editor: {
+      getText: () => '[Constants]\nglobal $a = 0\n\n[Present]\nif $a == 1\nendif\n',
+      getSelectedText: () => 'if $a == 1\nendif',
+      getCursor: () => ({ lineNumber: 1, column: 1 }),
+    },
+    ini: {
+      parse: () => ({
+        sections: [
+          { name: 'Constants', startLine: 1, endLine: 2, properties: {}, variables: { $a: '0' }, fullText: '[Constants]\nglobal $a = 0' },
+        ],
+        getSection: (name: string) =>
+          name === 'Constants'
+            ? { name: 'Constants', startLine: 1, endLine: 2, properties: {}, variables: { $a: '0' }, fullText: '[Constants]\nglobal $a = 0' }
+            : undefined,
+      }),
+      classifySection: () => 'constants',
+    },
+  };
+
+  const selRes = buildPromptContext(mockCtx, '설명해줘', 'selection');
+  assert.equal(selRes.promptText.includes('선택 코드 집중 컨텍스트'), true);
+  assert.equal(selRes.promptText.includes('if $a == 1'), true);
+
+  mockCtx.editor.getSelectedText = () => '';
+  const fallbackRes = buildPromptContext(mockCtx, '설명해줘', 'selection');
+  assert.equal(fallbackRes.detail.includes('선택 영역 없음'), true);
+});
+
+test('AI assistant buildPromptContext includes full code for non-INI files like HLSL in smart mode', () => {
+  const hlslCode = 'float4 main(float2 uv : TEXCOORD0) : SV_Target {\n  return float4(uv, 0, 1);\n}';
+  const mockCtx: any = {
+    workspace: { getCurrentFile: () => ({ name: 'RobinSheerFabric.hlsl', path: '/RobinSheerFabric.hlsl', location: 'disk' }) },
+    editor: {
+      getText: () => hlslCode,
+      getSelectedText: () => '',
+      getCursor: () => ({ lineNumber: 1, column: 1 }),
+    },
+    ini: {
+      parse: () => ({ sections: [], getSection: () => undefined }),
+      classifySection: () => 'other',
+    },
+  };
+
+  const smartRes = buildPromptContext(mockCtx, '이 셰이더 설명해줘', 'smart');
+  assert.equal(smartRes.promptText.includes('```hlsl'), true);
+  assert.equal(smartRes.promptText.includes('float4 main'), true);
+  assert.equal(smartRes.detail.includes('전체 첨부'), true);
+});
+
 
 
 

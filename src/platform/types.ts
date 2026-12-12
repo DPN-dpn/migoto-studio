@@ -104,6 +104,7 @@ export interface Platform {
   execProcess?(command: string, args: string[], cwd?: string, stdin?: string): Promise<ProcessOutput>;
   listDiskPlugins?(): Promise<DiskPlugin[]>;
   saveDiskPlugin?(id: string, manifestJson: string, scriptContent: string, files?: Record<string, string>): Promise<void>;
+  reinstallBundledPlugin?(id: string): Promise<DiskPlugin | null>;
   pickPluginZip?(): Promise<Uint8Array | null>;
   downloadBinary?(url: string): Promise<Uint8Array>;
 }

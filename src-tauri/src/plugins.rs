@@ -22,6 +22,48 @@ pub struct PluginDiskInfo {
   pub files: std::collections::HashMap<String, String>,
 }
 
+fn parse_manifest_version(json_str: &str) -> Option<String> {
+  serde_json::from_str::<serde_json::Value>(json_str)
+    .ok()
+    .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| s.to_string()))
+}
+
+fn sync_bundled_plugin(
+  plugins_root: &Path,
+  id: &str,
+  bundled_manifest: &str,
+  bundled_script: &str,
+  install_if_missing: bool,
+  force_reinstall: bool,
+) {
+  let target_dir = plugins_root.join(id);
+  let exists = target_dir.exists();
+  if !exists && !install_if_missing && !force_reinstall {
+    return;
+  }
+
+  let need_reinstall = force_reinstall || !exists || {
+    let installed_manifest_file = target_dir.join("plugin.json");
+    if let Ok(content) = fs::read_to_string(&installed_manifest_file) {
+      match (parse_manifest_version(bundled_manifest), parse_manifest_version(&content)) {
+        (Some(b), Some(i)) => b != i,
+        _ => false,
+      }
+    } else {
+      true
+    }
+  };
+
+  if need_reinstall {
+    if target_dir.exists() {
+      let _ = fs::remove_dir_all(&target_dir);
+    }
+    let _ = fs::create_dir_all(&target_dir);
+    let _ = fs::write(target_dir.join("plugin.json"), bundled_manifest);
+    let _ = fs::write(target_dir.join("plugin.js"), bundled_script);
+  }
+}
+
 pub fn plugins_dir() -> PathBuf {
   let p = crate::storage::data_dir().join("plugins");
   let _ = fs::create_dir_all(&p);
@@ -37,40 +79,15 @@ pub fn plugins_dir() -> PathBuf {
     let _ = fs::remove_dir_all(&legacy_zzmi);
   }
 
-  let custom_lint_dir = p.join("custom-lint");
-  let need_reinstall = had_legacy || !custom_lint_dir.exists() || {
-    let bundled_manifest = include_str!("../default-plugins/custom-lint/plugin.json");
-    let installed_manifest_file = custom_lint_dir.join("plugin.json");
-    if let Ok(content) = fs::read_to_string(&installed_manifest_file) {
-      let b_val: Option<String> = serde_json::from_str::<serde_json::Value>(bundled_manifest)
-        .ok()
-        .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| s.to_string()));
-      let i_val: Option<String> = serde_json::from_str::<serde_json::Value>(&content)
-        .ok()
-        .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| s.to_string()));
-      match (b_val, i_val) {
-        (Some(b), Some(i)) => b != i,
-        _ => false,
-      }
-    } else {
-      true
-    }
-  };
-
-  if need_reinstall {
-    if custom_lint_dir.exists() {
-      let _ = fs::remove_dir_all(&custom_lint_dir);
-    }
-    let _ = fs::create_dir_all(&custom_lint_dir);
-    let _ = fs::write(
-      custom_lint_dir.join("plugin.json"),
-      include_str!("../default-plugins/custom-lint/plugin.json"),
-    );
-    let _ = fs::write(
-      custom_lint_dir.join("plugin.js"),
-      include_str!("../default-plugins/custom-lint/plugin.js"),
-    );
-  }
+  // Ensure core bundled plugins are installed and kept in sync with app updates
+  sync_bundled_plugin(
+    &p,
+    "custom-lint",
+    include_str!("../default-plugins/custom-lint/plugin.json"),
+    include_str!("../default-plugins/custom-lint/plugin.js"),
+    true,
+    had_legacy,
+  );
 
   // Auto-prune legacy "asset-viewer" folder and ensure "texture-library" is freshly installed
   let legacy_asset_viewer = p.join("asset-viewer");
@@ -79,40 +96,33 @@ pub fn plugins_dir() -> PathBuf {
     let _ = fs::remove_dir_all(&legacy_asset_viewer);
   }
 
-  let texture_lib_dir = p.join("texture-library");
-  let need_reinstall_texture = had_legacy_asset || !texture_lib_dir.exists() || {
-    let bundled_manifest = include_str!("../default-plugins/texture-library/plugin.json");
-    let installed_manifest_file = texture_lib_dir.join("plugin.json");
-    if let Ok(content) = fs::read_to_string(&installed_manifest_file) {
-      let b_val: Option<String> = serde_json::from_str::<serde_json::Value>(bundled_manifest)
-        .ok()
-        .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| s.to_string()));
-      let i_val: Option<String> = serde_json::from_str::<serde_json::Value>(&content)
-        .ok()
-        .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| s.to_string()));
-      match (b_val, i_val) {
-        (Some(b), Some(i)) => b != i,
-        _ => false,
-      }
-    } else {
-      true
-    }
-  };
+  sync_bundled_plugin(
+    &p,
+    "texture-library",
+    include_str!("../default-plugins/texture-library/plugin.json"),
+    include_str!("../default-plugins/texture-library/plugin.js"),
+    true,
+    had_legacy_asset,
+  );
 
-  if need_reinstall_texture {
-    if texture_lib_dir.exists() {
-      let _ = fs::remove_dir_all(&texture_lib_dir);
-    }
-    let _ = fs::create_dir_all(&texture_lib_dir);
-    let _ = fs::write(
-      texture_lib_dir.join("plugin.json"),
-      include_str!("../default-plugins/texture-library/plugin.json"),
-    );
-    let _ = fs::write(
-      texture_lib_dir.join("plugin.js"),
-      include_str!("../default-plugins/texture-library/plugin.js"),
-    );
-  }
+  // Update optional bundled plugins automatically when already installed (without re-adding if user removed them)
+  sync_bundled_plugin(
+    &p,
+    "ai-assistant",
+    include_str!("../default-plugins/ai-assistant/plugin.json"),
+    include_str!("../default-plugins/ai-assistant/plugin.js"),
+    false,
+    false,
+  );
+
+  sync_bundled_plugin(
+    &p,
+    "python-runner",
+    include_str!("../default-plugins/python-runner/plugin.json"),
+    include_str!("../default-plugins/python-runner/plugin.js"),
+    false,
+    false,
+  );
 
   p
 }
@@ -475,4 +485,45 @@ pub fn save_disk_plugin(
     fs::write(dir.join("main.js"), script_content).map_err(|e| format!("main.js 저장 실패: {e}"))?;
   }
   Ok(())
+}
+
+/// Reinstall a bundled default plugin from the executable's embedded assets
+#[tauri::command]
+pub fn reinstall_bundled_plugin(id: String) -> Result<PluginDiskInfo, String> {
+  let (manifest_json, script_content) = match id.as_str() {
+    "custom-lint" => (
+      include_str!("../default-plugins/custom-lint/plugin.json"),
+      include_str!("../default-plugins/custom-lint/plugin.js"),
+    ),
+    "texture-library" => (
+      include_str!("../default-plugins/texture-library/plugin.json"),
+      include_str!("../default-plugins/texture-library/plugin.js"),
+    ),
+    "python-runner" => (
+      include_str!("../default-plugins/python-runner/plugin.json"),
+      include_str!("../default-plugins/python-runner/plugin.js"),
+    ),
+    "ai-assistant" => (
+      include_str!("../default-plugins/ai-assistant/plugin.json"),
+      include_str!("../default-plugins/ai-assistant/plugin.js"),
+    ),
+    _ => return Err(format!("내장 기본 플러그인이 아닙니다: {id}")),
+  };
+
+  let root = plugins_dir();
+  sync_bundled_plugin(&root, &id, manifest_json, script_content, true, true);
+
+  let target_dir = root.join(&id);
+  let mut files = std::collections::HashMap::new();
+  files.insert("plugin.json".to_string(), manifest_json.to_string());
+  files.insert("plugin.js".to_string(), script_content.to_string());
+
+  Ok(PluginDiskInfo {
+    id,
+    path: target_dir.to_string_lossy().to_string(),
+    manifest_json: manifest_json.to_string(),
+    script_content: script_content.to_string(),
+    entry_path: Some("plugin.js".to_string()),
+    files,
+  })
 }

@@ -830,6 +830,55 @@ export const web: Platform = {
 
     return [...defaultPlugins, ...customPlugins];
   },
+  reinstallBundledPlugin: async (id: string) => {
+    if (!DEFAULT_WEB_PLUGINS.includes(id)) return null;
+
+    // Remove from deleted defaults list so it persists on next load
+    try {
+      const deletedDefaults: string[] = JSON.parse(localStorage.getItem(STORAGE_DELETED_DEFAULTS) || '[]');
+      const next = deletedDefaults.filter((d) => d !== id);
+      localStorage.setItem(STORAGE_DELETED_DEFAULTS, JSON.stringify(next));
+    } catch {}
+
+    const resolvePluginUrl = (relPath: string): string => {
+      try {
+        if (typeof window !== 'undefined' && window.location && window.location.href) {
+          const u = new URL(window.location.href);
+          if (!u.pathname.endsWith('/')) {
+            const lastSlash = u.pathname.lastIndexOf('/');
+            u.pathname = u.pathname.substring(0, lastSlash + 1);
+          }
+          u.search = '';
+          u.hash = '';
+          return new URL(relPath, u.href).href;
+        }
+      } catch {}
+      return relPath.startsWith('/') ? relPath : `./${relPath}`;
+    };
+
+    const [mRes, sRes] = await Promise.all([
+      fetch(resolvePluginUrl(`default-plugins/${id}/plugin.json`)),
+      fetch(resolvePluginUrl(`default-plugins/${id}/plugin.js`)),
+    ]);
+
+    if (!mRes.ok || !sRes.ok) {
+      throw new Error(`기본 플러그인 "${id}" 파일을 불러올 수 없습니다.`);
+    }
+
+    const manifestJson = await mRes.text();
+    const scriptContent = await sRes.text();
+    return {
+      id,
+      path: `default-plugins/${id}`,
+      manifestJson,
+      scriptContent,
+      entryPath: 'plugin.js',
+      files: {
+        'plugin.json': manifestJson,
+        'plugin.js': scriptContent,
+      },
+    };
+  },
   saveDiskPlugin: async (
     id: string,
     manifestJson: string,

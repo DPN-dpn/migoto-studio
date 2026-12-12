@@ -192,6 +192,18 @@ export const desktop: Platform = {
   },
   saveDiskPlugin: (id: string, manifestJson: string, scriptContent: string, files?: Record<string, string>) =>
     invoke('save_disk_plugin', { id, manifestJson, scriptContent, files }),
+  reinstallBundledPlugin: async (id: string) => {
+    const p = await invoke<any>('reinstall_bundled_plugin', { id });
+    if (!p) return null;
+    return {
+      id: p.id,
+      path: p.path,
+      manifestJson: p.manifest_json,
+      scriptContent: p.script_content,
+      entryPath: p.entry_path,
+      files: p.files,
+    };
+  },
   pickPluginZip: async () => {
     const picked = await open({
       multiple: false,
