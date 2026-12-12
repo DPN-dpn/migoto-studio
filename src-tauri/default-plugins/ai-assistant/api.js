@@ -361,7 +361,8 @@ async function callSingleChatTurn(params) {
 					function: {
 						name: tc.function?.name || "",
 						arguments: typeof tc.function?.arguments === "string" ? tc.function.arguments : JSON.stringify(tc.function?.arguments || {})
-					}
+					},
+					...tc.extra_content ? { extra_content: tc.extra_content } : {}
 				})) : void 0;
 				const split = splitThinkingContent(rawContent);
 				const finalReasoning = [rawReasoning, split.reasoning].filter(Boolean).join("\n\n").trim();
@@ -370,7 +371,8 @@ async function callSingleChatTurn(params) {
 				return {
 					content: finalContent,
 					reasoning: finalReasoning,
-					toolCalls
+					toolCalls,
+					...msg?.extra_content ? { extraContent: msg.extra_content } : {}
 				};
 			}
 			const reader = res.body.getReader();
@@ -378,6 +380,7 @@ async function callSingleChatTurn(params) {
 			let buffer = "";
 			let rawContentAcc = "";
 			let rawReasoningAcc = "";
+			let messageExtraContent;
 			const toolCallsMap = /* @__PURE__ */ new Map();
 			while (true) {
 				const { done, value } = await reader.read();
@@ -410,6 +413,10 @@ async function callSingleChatTurn(params) {
 							rawReasoningAcc += rChunk;
 							textUpdated = true;
 						}
+						if (delta.extra_content && typeof delta.extra_content === "object") messageExtraContent = {
+							...messageExtraContent || {},
+							...delta.extra_content
+						};
 						if (Array.isArray(delta.tool_calls)) for (const tcDelta of delta.tool_calls) {
 							const idx = typeof tcDelta.index === "number" ? tcDelta.index : toolCallsMap.size;
 							let entry = toolCallsMap.get(idx);
@@ -427,6 +434,14 @@ async function callSingleChatTurn(params) {
 							if (tcDelta.id) entry.id = tcDelta.id;
 							if (tcDelta.function?.name) entry.function.name += tcDelta.function.name;
 							if (tcDelta.function?.arguments) entry.function.arguments += tcDelta.function.arguments;
+							if (tcDelta.extra_content && typeof tcDelta.extra_content === "object") entry.extra_content = {
+								...entry.extra_content || {},
+								...tcDelta.extra_content,
+								...tcDelta.extra_content.google ? { google: {
+									...entry.extra_content?.google || {},
+									...tcDelta.extra_content.google
+								} } : {}
+							};
 						}
 					} catch {}
 				}
@@ -442,7 +457,8 @@ async function callSingleChatTurn(params) {
 			return {
 				content: split.content || (assembledToolCalls.length > 0 ? "" : "(응답 없음)"),
 				reasoning: finalReasoning,
-				toolCalls: assembledToolCalls.length > 0 ? assembledToolCalls : void 0
+				toolCalls: assembledToolCalls.length > 0 ? assembledToolCalls : void 0,
+				...messageExtraContent ? { extraContent: messageExtraContent } : {}
 			};
 		} catch (err) {
 			if (signal.aborted) throw err;
@@ -523,7 +539,8 @@ async function callAiChatApi(options) {
 		messages.push({
 			role: "assistant",
 			content: turnRes.content || null,
-			tool_calls: turnRes.toolCalls
+			tool_calls: turnRes.toolCalls,
+			...turnRes.extraContent ? { extra_content: turnRes.extraContent } : {}
 		});
 		for (const tc of turnRes.toolCalls) {
 			if (signal.aborted) throw new DOMException("Aborted", "AbortError");

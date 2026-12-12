@@ -199,6 +199,7 @@ export interface ToolCallItem {
     name: string;
     arguments: string;
   };
+  extra_content?: Record<string, any>;
 }
 
 export interface ChatMessage {
@@ -207,6 +208,7 @@ export interface ChatMessage {
   tool_calls?: ToolCallItem[];
   tool_call_id?: string;
   name?: string;
+  extra_content?: Record<string, any>;
 }
 
 export function buildUserMessageContent(
@@ -230,6 +232,7 @@ export interface AiChatResponse {
   content: string;
   reasoning: string;
   toolCalls?: ToolCallItem[];
+  extraContent?: Record<string, any>;
   toolLogs?: AgentToolLog[];
 }
 
@@ -462,6 +465,7 @@ async function callSingleChatTurn(params: {
                   ? tc.function.arguments
                   : JSON.stringify(tc.function?.arguments || {}),
               },
+              ...(tc.extra_content ? { extra_content: tc.extra_content } : {}),
             }))
           : undefined;
 
@@ -471,15 +475,21 @@ async function callSingleChatTurn(params: {
         if (!toolCalls && finalContent) {
           onDelta?.(finalContent, finalReasoning);
         }
-        return { content: finalContent, reasoning: finalReasoning, toolCalls };
+        return {
+          content: finalContent,
+          reasoning: finalReasoning,
+          toolCalls,
+          ...(msg?.extra_content ? { extraContent: msg.extra_content } : {}),
+        };
       }
 
-      // SSE Streaming parser (supports text, reasoning_content, and incremental tool_calls)
+      // SSE Streaming parser (supports text, reasoning_content, incremental tool_calls, and Gemini extra_content/thought_signature)
       const reader = res.body.getReader();
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
       let rawContentAcc = '';
       let rawReasoningAcc = '';
+      let messageExtraContent: Record<string, any> | undefined;
       const toolCallsMap = new Map<number, ToolCallItem>();
 
       while (true) {
@@ -523,6 +533,10 @@ async function callSingleChatTurn(params: {
               textUpdated = true;
             }
 
+            if (delta.extra_content && typeof delta.extra_content === 'object') {
+              messageExtraContent = { ...(messageExtraContent || {}), ...delta.extra_content };
+            }
+
             if (Array.isArray(delta.tool_calls)) {
               for (const tcDelta of delta.tool_calls) {
                 const idx = typeof tcDelta.index === 'number' ? tcDelta.index : toolCallsMap.size;
@@ -538,6 +552,21 @@ async function callSingleChatTurn(params: {
                 if (tcDelta.id) entry.id = tcDelta.id;
                 if (tcDelta.function?.name) entry.function.name += tcDelta.function.name;
                 if (tcDelta.function?.arguments) entry.function.arguments += tcDelta.function.arguments;
+                // Preserve Gemini OpenAI-compat thought_signature in extra_content
+                if (tcDelta.extra_content && typeof tcDelta.extra_content === 'object') {
+                  entry.extra_content = {
+                    ...(entry.extra_content || {}),
+                    ...tcDelta.extra_content,
+                    ...(tcDelta.extra_content.google
+                      ? {
+                          google: {
+                            ...(entry.extra_content?.google || {}),
+                            ...tcDelta.extra_content.google,
+                          },
+                        }
+                      : {}),
+                  };
+                }
               }
             }
           } catch {
@@ -564,6 +593,7 @@ async function callSingleChatTurn(params: {
         content: finalContent,
         reasoning: finalReasoning,
         toolCalls: assembledToolCalls.length > 0 ? assembledToolCalls : undefined,
+        ...(messageExtraContent ? { extraContent: messageExtraContent } : {}),
       };
     } catch (err: any) {
       if (signal.aborted) {
@@ -676,11 +706,12 @@ export async function callAiChatApi(options: SendAiOptions): Promise<AiChatRespo
       };
     }
 
-    // 모델이 요청한 도구 실행 후 결과를 messages에 추가해 다음 라운드 진행
+    // 모델이 요청한 도구 실행 후 결과를 messages에 추가해 다음 라운드 진행 (Gemini thought_signature 포함)
     messages.push({
       role: 'assistant',
       content: turnRes.content || null,
       tool_calls: turnRes.toolCalls,
+      ...(turnRes.extraContent ? { extra_content: turnRes.extraContent } : {}),
     });
 
     for (const tc of turnRes.toolCalls) {

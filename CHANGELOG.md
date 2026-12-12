@@ -7,6 +7,8 @@
 ### 기능 개선
 
 ### 버그 수정
+- **AI 모딩 에이전트 (`ai-assistant` v1.6.1) Gemini Tool Calling `thought_signature` 누락 오류 수정**:
+  - Google Gemini Thinking 계열 모델(`gemini-2.5` / `3` / `3.5` / `4`)의 OpenAI 호환 API에서 도구 호출(`tool_calls`) 응답에 포함되는 `extra_content.google.thought_signature` 필드를 SSE 스트리밍 및 비스트리밍 응답 모두에서 보존하고 다음 라운드 요청에 그대로 되돌려 보내도록 수정 (`API 오류 (400): Function call is missing a thought_signature` 해결)
 
 ---
 
