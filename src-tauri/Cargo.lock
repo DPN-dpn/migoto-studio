@@ -1924,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "migoto-studio"
-version = "0.13.10"
+version = "0.13.11"
 dependencies = [
  "encoding_rs",
  "log",
